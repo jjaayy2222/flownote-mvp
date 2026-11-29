@@ -23,8 +23,8 @@ from backend.agent.chat.state import (  # type: ignore[import, import-untyped, r
     AgentState,
     FeedbackEntry,
 )
-from backend.api.models.shared import (  # type: ignore[import, import-untyped, reportMissingImports]
-    RATING_DOWN,
+from backend.api.models.shared import (
+    RATING_DOWN,  # type: ignore[import, import-untyped, reportMissingImports]
 )
 
 # -------------------------------------------------------------------------
@@ -48,7 +48,11 @@ _TEST_CALL_ID = "call_test_001"
 _TEST_FEEDBACK_TS = "2026-01-01T00:00:00Z"
 
 _PLANNER_FAIL_SUBSTRING = "Planner 실행에 실패했습니다"
+_PLANNER_CONFIG_FAIL_SUBSTRING = "설정 오류"
+_PLANNER_PARSE_FAIL_SUBSTRING = "파싱 오류"
 _RESPONDER_FAIL_SUBSTRING = "오류가 발생했습니다"
+_RESPONDER_CONFIG_FAIL_SUBSTRING = "서비스 설정 오류"
+_RESPONDER_PARSE_FAIL_SUBSTRING = "응답을 처리하는 중"
 _RAW_EXC_SENTINEL = "internal_config_detail_must_not_leak"
 
 
@@ -274,6 +278,8 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         get_service_side_effect: Optional[Exception] = None,
         expected_context: str = "",
         initial_context: str = "",
+        expected_error_substring: str = _PLANNER_FAIL_SUBSTRING,
+        forbidden_error_substring: Optional[str] = None,
     ) -> None:
         """검색 노드 예외 발생 시 Fail-safe, 비오염 및 입력 상태 불변성을 검증하는 헬퍼."""
         self._configure_llm_service_mock(
@@ -294,6 +300,9 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.get("planner_failed"))
         error_message = str(result.get("planner_error_message", ""))
         self.assertIn(_PLANNER_FAIL_SUBSTRING, error_message)
+        self.assertIn(expected_error_substring, error_message)
+        if forbidden_error_substring:
+            self.assertNotIn(forbidden_error_substring, error_message)
         self.assertNotIn(_RAW_EXC_SENTINEL, error_message)
         self.assertEqual(result.get("search_context"), expected_context)
         self.assertEqual(result.get("source_documents"), [])
@@ -304,6 +313,8 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         *,
         side_effect: Optional[Exception] = None,
         get_llm_side_effect: Optional[Exception] = None,
+        expected_error_substring: str = _RESPONDER_FAIL_SUBSTRING,
+        forbidden_error_substring: Optional[str] = None,
     ) -> None:
         """responder_node 실패 시 폴백 응답, 원문 예외 비노출 및 입력 상태 불변성을 검증하는 헬퍼."""
         self._configure_llm_service_mock(
@@ -317,8 +328,11 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         result = await responder_node(state)
 
         self.assertEqual(state, state_snapshot)
-        self._assert_responder_wiring(result, _RESPONDER_FAIL_SUBSTRING)
-        self.assertNotIn(_RAW_EXC_SENTINEL, str(result.get("final_answer", "")))
+        self._assert_responder_wiring(result, expected_error_substring)
+        final_answer = str(result.get("final_answer", ""))
+        if forbidden_error_substring:
+            self.assertNotIn(forbidden_error_substring, final_answer)
+        self.assertNotIn(_RAW_EXC_SENTINEL, final_answer)
 
     # -------------------------------------------------------------------------
     # 1. Router Edge Tests (Independent Route Contract Verification)
@@ -432,7 +446,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
     async def test_standard_rag_node_llm_setup_failure_handling(
         self, mock_get_svc: MagicMock
     ) -> None:
-        """API 키 누락 등으로 _get_llm()이 ValueError를 발생시켜도 예외가 탈출하지 않는지 검증."""
+        """API 키 누락 등으로 _get_llm()이 ValueError를 발생시켜도 파싱 오류로 오인하지 않고 설정 오류 폴백을 반환하는지 검증."""
         await self._run_and_verify_search_node_failure(
             standard_rag_node,
             mock_get_svc,
@@ -441,6 +455,23 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             ),
             expected_context="보존될 기존 문맥",
             initial_context="보존될 기존 문맥",
+            expected_error_substring=_PLANNER_CONFIG_FAIL_SUBSTRING,
+            forbidden_error_substring=_PLANNER_PARSE_FAIL_SUBSTRING,
+        )
+
+    @patch("backend.agent.chat.nodes.get_chat_service")
+    async def test_standard_rag_node_response_parsing_failure_handling(
+        self, mock_get_svc: MagicMock
+    ) -> None:
+        """LLM 호출 중 ValueError 발생 시 응답 파싱 오류 메시지로 분리 처리되는지 검증."""
+        await self._run_and_verify_search_node_failure(
+            standard_rag_node,
+            mock_get_svc,
+            side_effect=ValueError(f"Malformed output ({_RAW_EXC_SENTINEL})"),
+            expected_context="보존될 기존 문맥",
+            initial_context="보존될 기존 문맥",
+            expected_error_substring=_PLANNER_PARSE_FAIL_SUBSTRING,
+            forbidden_error_substring=_PLANNER_CONFIG_FAIL_SUBSTRING,
         )
 
     @patch("backend.agent.chat.nodes.get_chat_service")
@@ -508,13 +539,128 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
     async def test_responder_node_llm_setup_failure_fallback(
         self, mock_get_svc: MagicMock
     ) -> None:
-        """responder_node에서 _get_llm()이 ValueError를 발생시켜도 폴백 응답을 반환하는지 검증."""
+        """responder_node에서 _get_llm()이 ValueError를 발생시켜도 파싱 오류가 아닌 설정 오류 폴백을 반환하는지 검증."""
         await self._run_and_verify_responder_failure(
             mock_get_svc,
             get_llm_side_effect=ValueError(
                 f"OpenAI API key missing ({_RAW_EXC_SENTINEL})"
             ),
+            expected_error_substring=_RESPONDER_CONFIG_FAIL_SUBSTRING,
+            forbidden_error_substring=_RESPONDER_PARSE_FAIL_SUBSTRING,
         )
+
+    @patch("backend.agent.chat.nodes.get_chat_service")
+    async def test_responder_node_response_parsing_failure_fallback(
+        self, mock_get_svc: MagicMock
+    ) -> None:
+        """responder_node에서 LLM 응답 처리 중 ValueError 발생 시 응답 처리 오류 폴백을 반환하는지 검증."""
+        await self._run_and_verify_responder_failure(
+            mock_get_svc,
+            side_effect=ValueError(f"Invalid model output ({_RAW_EXC_SENTINEL})"),
+            expected_error_substring=_RESPONDER_PARSE_FAIL_SUBSTRING,
+            forbidden_error_substring=_RESPONDER_CONFIG_FAIL_SUBSTRING,
+        )
+
+    async def test_stream_events_emits_responder_fallback_before_done(self) -> None:
+        """스트리밍 중 responder_node 설정 실패로 토큰 청크가 없어도 on_chain_end 폴백 응답이 token SSE로 전달되는지 검증."""
+        from backend.services.chat_service import (
+            ChatService,  # type: ignore[import, import-untyped, reportMissingImports]
+        )
+
+        mock_history_service = MagicMock()
+        mock_history_service.add_message = AsyncMock()
+        mock_history_service.get_history = AsyncMock(return_value=[])
+        chat_svc = ChatService(
+            hybrid_search_service=MagicMock(),
+            onboarding_service=MagicMock(),
+            chat_history_service=mock_history_service,
+        )
+
+        fallback_text = (
+            "죄송합니다, AI 서비스 설정 오류로 인해 답변을 생성할 수 없습니다."
+        )
+
+        async def _fallback_only_stream():
+            yield {
+                "event": "on_chain_end",
+                "name": "responder",
+                "data": {"output": {"final_answer": fallback_text}},
+            }
+
+        mock_agent_graph = MagicMock()
+        mock_agent_graph.astream_events = MagicMock(
+            return_value=_fallback_only_stream()
+        )
+
+        events: List[str] = []
+        async for sse in chat_svc._process_stream_events(
+            agent_graph=mock_agent_graph,
+            initial_state={},
+            start_time=0.0,
+            setup_duration=0.0,
+            user_id=_TEST_USER_ID,
+            session_id=_TEST_SESSION_ID,
+            query="테스트 질의",
+        ):
+            events.append(sse)
+
+        token_events = [e for e in events if '"type": "token"' in e]
+        done_events = [e for e in events if "[DONE]" in e]
+        self.assertEqual(len(token_events), 1)
+        self.assertIn(fallback_text, token_events[0])
+        self.assertEqual(len(done_events), 1)
+        self.assertLess(events.index(token_events[0]), events.index(done_events[0]))
+        self.assertEqual(mock_history_service.add_message.call_count, 2)
+
+    async def test_stream_events_does_not_duplicate_streamed_responder_output(
+        self,
+    ) -> None:
+        """정상 스트리밍으로 토큰 청크가 이미 전달된 경우 responder on_chain_end에서 중복 발행하지 않는지 검증."""
+        from backend.services.chat_service import (
+            ChatService,  # type: ignore[import, import-untyped, reportMissingImports]
+        )
+
+        mock_history_service = MagicMock()
+        mock_history_service.add_message = AsyncMock()
+        mock_history_service.get_history = AsyncMock(return_value=[])
+        chat_svc = ChatService(
+            hybrid_search_service=MagicMock(),
+            onboarding_service=MagicMock(),
+            chat_history_service=mock_history_service,
+        )
+
+        async def _normal_stream():
+            chunk = MagicMock()
+            chunk.content = "정상 답변"
+            yield {
+                "event": "on_chat_model_stream",
+                "name": None,
+                "data": {"chunk": chunk},
+            }
+            yield {
+                "event": "on_chain_end",
+                "name": "responder",
+                "data": {"output": {"final_answer": "정상 답변"}},
+            }
+
+        mock_agent_graph = MagicMock()
+        mock_agent_graph.astream_events = MagicMock(return_value=_normal_stream())
+
+        events: List[str] = []
+        async for sse in chat_svc._process_stream_events(
+            agent_graph=mock_agent_graph,
+            initial_state={},
+            start_time=0.0,
+            setup_duration=0.0,
+            user_id=_TEST_USER_ID,
+            session_id=_TEST_SESSION_ID,
+            query="테스트 질의",
+        ):
+            events.append(sse)
+
+        token_events = [e for e in events if '"type": "token"' in e]
+        self.assertEqual(len(token_events), 1)
+        self.assertIn("정상 답변", token_events[0])
 
 
 if __name__ == "__main__":
