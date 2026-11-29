@@ -83,12 +83,18 @@ class _StreamEvent(TypedDict, total=False):
 
 _LANGGRAPH_EVENT_ON_CHAT_MODEL_STREAM: str = "on_chat_model_stream"
 _LANGGRAPH_EVENT_ON_LLM_STREAM: str = "on_llm_stream"
+_LANGGRAPH_EVENT_ON_CHAIN_END: str = "on_chain_end"
+_RESPONDER_NODE_NAME: str = "responder"
 
-# 토큰 청크 데이터 접근 키
+# 토큰 청크 및 체인 종료 출력 접근 키
 _CHUNK_KEY: str = "chunk"
 _CONTENT_KEY: str = "content"
 _EVENT_NAME_KEY: str = "event"
 _EVENT_DATA_KEY: str = "data"
+_NODE_NAME_KEY: str = "name"
+_OUTPUT_KEY: str = "output"
+_FINAL_ANSWER_KEY: str = "final_answer"
+_RESPONDER_FAILED_KEY: str = "responder_failed"
 
 # 에러 코드 상수 (하드코딩 방지)
 _ERROR_CODE_STREAM_ERROR: str = "STREAM_ERROR"
@@ -187,6 +193,46 @@ def _extract_token_from_event(event: Mapping[str, Any]) -> str | None:
     return content
 
 
+def extract_responder_fallback_from_event(
+    event: Any,
+    *,
+    has_streamed_tokens: bool = False,
+) -> tuple[str | None, bool]:
+    """
+    `responder` 노드의 `on_chain_end` 이벤트에서 폴백 응답을 추출한다.
+
+    Returns:
+        `(fallback_answer, is_explicit_fallback)` 튜플.
+        - `responder_failed=True`인 경우 이미 일부 토큰이 스트리밍되었더라도 폴백 응답과 `True`를 반환합니다.
+        - 스트리밍된 토큰이 전혀 없는 상태에서 `final_answer`가 존재하면 해당 텍스트를 반환합니다.
+    """
+    if not isinstance(event, Mapping):
+        return None, False
+    if (
+        event.get(_EVENT_NAME_KEY) != _LANGGRAPH_EVENT_ON_CHAIN_END
+        or event.get(_NODE_NAME_KEY) != _RESPONDER_NODE_NAME
+    ):
+        return None, False
+
+    raw_data = event.get(_EVENT_DATA_KEY)
+    if not isinstance(raw_data, Mapping):
+        return None, False
+
+    output = raw_data.get(_OUTPUT_KEY)
+    if not isinstance(output, Mapping):
+        return None, False
+
+    final_answer = output.get(_FINAL_ANSWER_KEY)
+    if not isinstance(final_answer, str) or not final_answer.strip():
+        return None, False
+
+    responder_failed = output.get(_RESPONDER_FAILED_KEY) is True
+    if responder_failed or not has_streamed_tokens:
+        return final_answer, responder_failed
+
+    return None, False
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 메인 스트리밍 어댑터
 # ─────────────────────────────────────────────────────────────────────────────
@@ -203,7 +249,8 @@ async def stream_agent_response(
     LangGraph 그래프를 실행하고 모델이 생성하는 토큰을 `StreamChunk`로 발행한다.
 
     이 함수는 LangGraph Native `astream_events` API를 사용하여
-    이벤트 스트림에서 모델 스트림 이벤트(`on_chat_model_stream`)만 추출하고,
+    이벤트 스트림에서 모델 스트림 이벤트(`on_chat_model_stream`)와
+    `responder` 노드의 폴백 완료 이벤트(`on_chain_end`)를 추출하고,
     나머지 이벤트는 내부 관측성 로그로만 기록한다.
 
     Graceful Teardown:
@@ -219,6 +266,7 @@ async def stream_agent_response(
     Yields:
         StreamChunk: TokenChunk (토큰) | DoneChunk (완료) | ErrorChunk (오류)
     """
+    has_streamed_tokens = False
     try:
         async for event in graph.astream_events(
             inputs,
@@ -227,7 +275,17 @@ async def stream_agent_response(
         ):
             token = _extract_token_from_event(event)
             if token is not None:
+                has_streamed_tokens = True
                 yield TokenChunk(data=token)
+                continue
+
+            fallback_answer, _ = extract_responder_fallback_from_event(
+                event,
+                has_streamed_tokens=has_streamed_tokens,
+            )
+            if fallback_answer is not None:
+                has_streamed_tokens = True
+                yield TokenChunk(data=fallback_answer)
             else:
                 # 비스트림 이벤트: 내부 관측성 로그로만 기록 (클라이언트에 미노출)
                 logger.debug(

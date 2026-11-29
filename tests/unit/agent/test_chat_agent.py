@@ -298,6 +298,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(state, state_snapshot)
         self.assertTrue(result.get("planner_failed"))
+        # pyrefly: ignore[unnecessary-type-conversion]
         error_message = str(result.get("planner_error_message", ""))
         self.assertIn(_PLANNER_FAIL_SUBSTRING, error_message)
         self.assertIn(expected_error_substring, error_message)
@@ -328,11 +329,34 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         result = await responder_node(state)
 
         self.assertEqual(state, state_snapshot)
+        self.assertTrue(result.get("responder_failed"))
         self._assert_responder_wiring(result, expected_error_substring)
         final_answer = str(result.get("final_answer", ""))
         if forbidden_error_substring:
             self.assertNotIn(forbidden_error_substring, final_answer)
         self.assertNotIn(_RAW_EXC_SENTINEL, final_answer)
+
+    def _build_test_chat_service(
+        self,
+        *,
+        existing_history: Optional[List[Any]] = None,
+    ) -> tuple[Any, MagicMock]:
+        """스트리밍 및 히스토리 테스트용 ChatService와 Mock ChatHistoryService를 생성합니다."""
+        from backend.services.chat_service import (  # type: ignore[import, import-untyped, reportMissingImports]
+            ChatService,
+        )
+
+        mock_history_service = MagicMock()
+        mock_history_service.add_message = AsyncMock()
+        mock_history_service.get_history = AsyncMock(
+            return_value=list(existing_history or [])
+        )
+        chat_svc = ChatService(
+            hybrid_search_service=MagicMock(),
+            onboarding_service=MagicMock(),
+            chat_history_service=mock_history_service,
+        )
+        return chat_svc, mock_history_service
 
     # -------------------------------------------------------------------------
     # 1. Router Edge Tests (Independent Route Contract Verification)
@@ -523,6 +547,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         passed_messages = mock_llm.ainvoke.call_args.args[0]
         self.assertIsInstance(passed_messages[0], SystemMessage)
         self.assertIn("프로젝트 A 진행 중.", passed_messages[0].content)
+        self.assertFalse(result.get("responder_failed", False))
         self._assert_responder_wiring(result, llm_output)
 
     @patch("backend.agent.chat.nodes.get_chat_service")
@@ -562,20 +587,8 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_stream_events_emits_responder_fallback_before_done(self) -> None:
-        """스트리밍 중 responder_node 설정 실패로 토큰 청크가 없어도 on_chain_end 폴백 응답이 token SSE로 전달되는지 검증."""
-        from backend.services.chat_service import (
-            ChatService,  # type: ignore[import, import-untyped, reportMissingImports]
-        )
-
-        mock_history_service = MagicMock()
-        mock_history_service.add_message = AsyncMock()
-        mock_history_service.get_history = AsyncMock(return_value=[])
-        chat_svc = ChatService(
-            hybrid_search_service=MagicMock(),
-            onboarding_service=MagicMock(),
-            chat_history_service=mock_history_service,
-        )
-
+        """스트리밍 중 responder_node 실패 시 폴백 token, TTFT 기록, 히스토리 저장 및 [DONE] 순서를 검증."""
+        chat_svc, mock_history_service = self._build_test_chat_service()
         fallback_text = (
             "죄송합니다, AI 서비스 설정 오류로 인해 답변을 생성할 수 없습니다."
         )
@@ -584,7 +597,12 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             yield {
                 "event": "on_chain_end",
                 "name": "responder",
-                "data": {"output": {"final_answer": fallback_text}},
+                "data": {
+                    "output": {
+                        "final_answer": fallback_text,
+                        "responder_failed": True,
+                    }
+                },
             }
 
         mock_agent_graph = MagicMock()
@@ -593,6 +611,65 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         )
 
         events: List[str] = []
+        with patch.object(chat_svc, "_log_ttft_once") as mock_ttft:
+            async for sse in chat_svc._process_stream_events(
+                agent_graph=mock_agent_graph,
+                initial_state={},
+                start_time=0.0,
+                setup_duration=0.0,
+                user_id=_TEST_USER_ID,
+                session_id=_TEST_SESSION_ID,
+                query="테스트 질의",
+            ):
+                events.append(sse)
+
+        mock_ttft.assert_called_once()
+        token_events = [e for e in events if '"type": "token"' in e]
+        done_events = [e for e in events if "[DONE]" in e]
+        self.assertEqual(len(token_events), 1)
+        self.assertIn(fallback_text, token_events[0])
+        self.assertEqual(len(done_events), 1)
+        self.assertLess(events.index(token_events[0]), events.index(done_events[0]))
+
+        self.assertEqual(mock_history_service.add_message.call_count, 2)
+        user_call, assistant_call = mock_history_service.add_message.call_args_list
+        self.assertEqual(user_call.args, (_TEST_SESSION_ID, "user", "테스트 질의"))
+        self.assertEqual(
+            assistant_call.args, (_TEST_SESSION_ID, "assistant", fallback_text)
+        )
+
+    async def test_stream_events_does_not_duplicate_streamed_responder_output(
+        self,
+    ) -> None:
+        """정상 스트리밍 시 청크가 on_chain_end 이전에 발행되고 on_chain_end에서 중복 발행되지 않음을 검증."""
+        chat_svc, mock_history_service = self._build_test_chat_service()
+        chain_end_yielded = False
+
+        async def _normal_stream():
+            nonlocal chain_end_yielded
+            chunk = MagicMock()
+            chunk.content = "스트리밍 청크 토큰"
+            yield {
+                "event": "on_chat_model_stream",
+                "name": None,
+                "data": {"chunk": chunk},
+            }
+            chain_end_yielded = True
+            yield {
+                "event": "on_chain_end",
+                "name": "responder",
+                "data": {
+                    "output": {
+                        "final_answer": "체인 종료 최종 문자열",
+                        "responder_failed": False,
+                    }
+                },
+            }
+
+        mock_agent_graph = MagicMock()
+        mock_agent_graph.astream_events = MagicMock(return_value=_normal_stream())
+
+        events_with_phase: List[tuple[str, bool]] = []
         async for sse in chat_svc._process_stream_events(
             agent_graph=mock_agent_graph,
             initial_state={},
@@ -602,36 +679,33 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             session_id=_TEST_SESSION_ID,
             query="테스트 질의",
         ):
-            events.append(sse)
+            events_with_phase.append((sse, chain_end_yielded))
 
-        token_events = [e for e in events if '"type": "token"' in e]
-        done_events = [e for e in events if "[DONE]" in e]
-        self.assertEqual(len(token_events), 1)
-        self.assertIn(fallback_text, token_events[0])
-        self.assertEqual(len(done_events), 1)
-        self.assertLess(events.index(token_events[0]), events.index(done_events[0]))
-        self.assertEqual(mock_history_service.add_message.call_count, 2)
+        token_entries = [
+            (sse, after_chain_end)
+            for sse, after_chain_end in events_with_phase
+            if '"type": "token"' in sse
+        ]
+        self.assertEqual(len(token_entries), 1)
+        token_sse, emitted_after_chain_end = token_entries[0]
+        self.assertFalse(emitted_after_chain_end)
+        self.assertIn("스트리밍 청크 토큰", token_sse)
+        self.assertNotIn("체인 종료 최종 문자열", token_sse)
+        assistant_call = mock_history_service.add_message.call_args_list[1]
+        self.assertEqual(
+            assistant_call.args, (_TEST_SESSION_ID, "assistant", "스트리밍 청크 토큰")
+        )
 
-    async def test_stream_events_does_not_duplicate_streamed_responder_output(
+    async def test_stream_events_replaces_partial_chunks_on_responder_fallback(
         self,
     ) -> None:
-        """정상 스트리밍으로 토큰 청크가 이미 전달된 경우 responder on_chain_end에서 중복 발행하지 않는지 검증."""
-        from backend.services.chat_service import (
-            ChatService,  # type: ignore[import, import-untyped, reportMissingImports]
-        )
+        """일부 토큰 스트리밍 후 responder가 실패해 폴백을 반환하면 폴백을 발행·저장하고 부분 청크를 완결 답으로 저장하지 않음을 검증."""
+        chat_svc, mock_history_service = self._build_test_chat_service()
+        fallback_text = "죄송합니다, 예상치 못한 내부 오류가 발생했습니다."
 
-        mock_history_service = MagicMock()
-        mock_history_service.add_message = AsyncMock()
-        mock_history_service.get_history = AsyncMock(return_value=[])
-        chat_svc = ChatService(
-            hybrid_search_service=MagicMock(),
-            onboarding_service=MagicMock(),
-            chat_history_service=mock_history_service,
-        )
-
-        async def _normal_stream():
+        async def _partial_then_fallback():
             chunk = MagicMock()
-            chunk.content = "정상 답변"
+            chunk.content = "부분 청크"
             yield {
                 "event": "on_chat_model_stream",
                 "name": None,
@@ -640,11 +714,18 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             yield {
                 "event": "on_chain_end",
                 "name": "responder",
-                "data": {"output": {"final_answer": "정상 답변"}},
+                "data": {
+                    "output": {
+                        "final_answer": fallback_text,
+                        "responder_failed": True,
+                    }
+                },
             }
 
         mock_agent_graph = MagicMock()
-        mock_agent_graph.astream_events = MagicMock(return_value=_normal_stream())
+        mock_agent_graph.astream_events = MagicMock(
+            return_value=_partial_then_fallback()
+        )
 
         events: List[str] = []
         async for sse in chat_svc._process_stream_events(
@@ -659,8 +740,142 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             events.append(sse)
 
         token_events = [e for e in events if '"type": "token"' in e]
-        self.assertEqual(len(token_events), 1)
-        self.assertIn("정상 답변", token_events[0])
+        self.assertEqual(len(token_events), 2)
+        self.assertIn("부분 청크", token_events[0])
+        self.assertIn(fallback_text, token_events[1])
+        assistant_call = mock_history_service.add_message.call_args_list[1]
+        self.assertEqual(
+            assistant_call.args, (_TEST_SESSION_ID, "assistant", fallback_text)
+        )
+
+    async def test_stream_agent_response_emits_responder_fallback(self) -> None:
+        """활성 /stream 어댑터(stream_agent_response)가 responder on_chain_end 폴백을 TokenChunk로 발행하고 정상 스트림은 중복 발행하지 않는지 검증."""
+        from langchain_core.runnables import RunnableConfig  # type: ignore[import]
+
+        from backend.agent.streaming import (  # type: ignore[import, import-untyped, reportMissingImports]
+            stream_agent_response,
+        )
+        from backend.schemas.streaming import (  # type: ignore[import, import-untyped, reportMissingImports]
+            DoneChunk,
+            TokenChunk,
+        )
+
+        fallback_text = (
+            "죄송합니다, AI 서비스 설정 오류로 인해 답변을 생성할 수 없습니다."
+        )
+        config = RunnableConfig(configurable={"thread_id": _TEST_SESSION_ID})
+
+        async def _fallback_graph(*_args: Any, **_kwargs: Any):
+            yield {
+                "event": "on_chain_end",
+                "name": "responder",
+                "data": {
+                    "output": {
+                        "final_answer": fallback_text,
+                        "responder_failed": True,
+                    }
+                },
+            }
+
+        mock_graph = MagicMock()
+        mock_graph.astream_events = MagicMock(side_effect=_fallback_graph)
+
+        chunks = [c async for c in stream_agent_response(mock_graph, {}, config)]
+        self.assertEqual(len(chunks), 2)
+        first_chunk = chunks[0]
+        assert isinstance(first_chunk, TokenChunk)
+        self.assertEqual(first_chunk.data, fallback_text)
+        self.assertIsInstance(chunks[1], DoneChunk)
+
+        async def _normal_graph(*_args: Any, **_kwargs: Any):
+            chunk = MagicMock()
+            chunk.content = "정상 청크"
+            yield {
+                "event": "on_chat_model_stream",
+                "name": None,
+                "data": {"chunk": chunk},
+            }
+            yield {
+                "event": "on_chain_end",
+                "name": "responder",
+                "data": {
+                    "output": {
+                        "final_answer": "정상 청크",
+                        "responder_failed": False,
+                    }
+                },
+            }
+
+        mock_graph.astream_events = MagicMock(side_effect=_normal_graph)
+        normal_chunks = [c async for c in stream_agent_response(mock_graph, {}, config)]
+        self.assertEqual(len(normal_chunks), 2)
+        first_normal = normal_chunks[0]
+        assert isinstance(first_normal, TokenChunk)
+        self.assertEqual(first_normal.data, "정상 청크")
+        self.assertIsInstance(normal_chunks[1], DoneChunk)
+
+        async def _partial_then_fallback_graph(*_args: Any, **_kwargs: Any):
+            chunk = MagicMock()
+            chunk.content = "부분 청크"
+            yield {
+                "event": "on_chat_model_stream",
+                "name": None,
+                "data": {"chunk": chunk},
+            }
+            yield {
+                "event": "on_chain_end",
+                "name": "responder",
+                "data": {
+                    "output": {
+                        "final_answer": fallback_text,
+                        "responder_failed": True,
+                    }
+                },
+            }
+
+        mock_graph.astream_events = MagicMock(side_effect=_partial_then_fallback_graph)
+        partial_fallback_chunks = [
+            c async for c in stream_agent_response(mock_graph, {}, config)
+        ]
+        self.assertEqual(len(partial_fallback_chunks), 3)
+        second_chunk = partial_fallback_chunks[1]
+        assert isinstance(second_chunk, TokenChunk)
+        self.assertEqual(second_chunk.data, fallback_text)
+        self.assertIsInstance(partial_fallback_chunks[2], DoneChunk)
+
+    async def test_save_chat_history_repairs_orphaned_user_turn_on_retry(self) -> None:
+        """user 메시지 저장 후 assistant 저장 실패로 고아 턴이 남았을 때 재시도 시 누락된 assistant 메시지만 복구 저장하는지 검증."""
+        from backend.api.models import (  # type: ignore[import, import-untyped, reportMissingImports]
+            ChatMessage,
+        )
+
+        orphaned_user_msg = ChatMessage(
+            role="user",
+            content="테스트 질의",
+            timestamp=_TEST_FEEDBACK_TS,
+            message_id=None,
+            turn_id="turn-orphan-001",
+        )
+        chat_svc, mock_history_service = self._build_test_chat_service(
+            existing_history=[orphaned_user_msg]
+        )
+
+        repaired = await chat_svc._save_chat_history(
+            session_id=_TEST_SESSION_ID,
+            query="테스트 질의",
+            full_content="복구된 어시스턴트 응답",
+            message_id="msg-orphan-001",
+            turn_id="turn-orphan-001",
+        )
+
+        self.assertTrue(repaired)
+        mock_history_service.add_message.assert_called_once_with(
+            _TEST_SESSION_ID,
+            "assistant",
+            "복구된 어시스턴트 응답",
+            message_id="msg-orphan-001",
+            turn_id="turn-orphan-001",
+        )
 
 
 if __name__ == "__main__":
