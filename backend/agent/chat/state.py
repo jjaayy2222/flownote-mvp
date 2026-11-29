@@ -50,8 +50,9 @@ class AgentState(TypedDict):
     planner_failed: NotRequired[Optional[bool]]
     planner_error_message: NotRequired[Optional[str]]
 
-    # 클라이언트에게 반환할 최종 완성 답변
+    # 클라이언트에게 반환할 최종 완성 답변 및 응답 노드 실패 여부
     final_answer: NotRequired[Optional[str]]
+    responder_failed: NotRequired[Optional[bool]]
 
     # 검색된 원본 문서 목록(SSE 'sources' 전송용)
     source_documents: NotRequired[Optional[list[dict]]]

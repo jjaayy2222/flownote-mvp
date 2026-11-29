@@ -42,7 +42,10 @@ from langchain_core.retrievers import (
 from backend.agent.chat.state import (
     FeedbackEntry,  # type: ignore[import, import-untyped]
 )
-from backend.agent.error_utils import log_agent_error
+from backend.agent.error_utils import is_system_error, log_agent_error
+from backend.agent.streaming import (  # type: ignore[import, import-untyped, reportMissingImports]
+    extract_responder_fallback_from_event,
+)
 from backend.api.models import (
     ChatMessage,  # type: ignore[import, import-untyped, reportMissingImports]
 )
@@ -497,20 +500,45 @@ Standalone Question:"""
                 return self._format_sse_event("sources", data=sources_payload)
         return None
 
-    def _extract_responder_fallback(self, event: Any) -> Optional[str]:
-        """Responder 노드 완료 이벤트에서 스트리밍되지 않은 폴백 응답 텍스트를 추출합니다."""
-        if not isinstance(event, dict):
-            return None
-        data = event.get("data")
-        if not isinstance(data, dict):
-            return None
-        responder_output = data.get("output")
-        if not isinstance(responder_output, dict):
-            return None
-        final_answer = responder_output.get("final_answer")
-        if isinstance(final_answer, str) and final_answer.strip():
-            return final_answer
-        return None
+    async def _inspect_turn_commit_state(
+        self,
+        session_id: str,
+        effective_turn_id: str,
+        effective_message_id: str,
+    ) -> Tuple[bool, bool]:
+        """세션 히스토리에서 해당 턴의 user/assistant 메시지 저장 여부를 각각 조회합니다."""
+        if not session_id:
+            return False, False
+        try:
+            recent_messages = await self.chat_history_service.get_history(
+                session_id, limit=50
+            )
+            user_saved = any(
+                getattr(m, "role", None) == "user"
+                and getattr(m, "turn_id", None) == effective_turn_id
+                for m in recent_messages
+            )
+            assistant_saved = any(
+                (
+                    getattr(m, "role", None) == "assistant"
+                    and getattr(m, "turn_id", None) == effective_turn_id
+                )
+                or (
+                    effective_message_id
+                    and getattr(m, "message_id", None) == effective_message_id
+                )
+                for m in recent_messages
+            )
+            return user_saved, assistant_saved
+        except Exception as e:
+            if is_system_error(e):
+                raise
+            # 멱등성 검사 실패 시(Redis 일시 장애 등) 저장을 차단하지 않고 경고 후 저장 진행
+            logger.warning(
+                "[IDEMPOTENCY] Failed to verify existing turn_id (%s), proceeding with save",
+                type(e).__name__,
+            )
+            return False, False
 
     async def _save_chat_history(
         self,
@@ -526,7 +554,8 @@ Standalone Question:"""
         - turn_id: user+assistant 메시지를 하나의 대화 턴으로 연결하는 식별자.
           동시 요청이 같은 세션에서 발생해도 Q/A 쌍이 뒤섞이지 않도록 보호합니다.
         - message_id: assistant 메시지 식별자. 피드백 대상 조회 시 정확 매칭에 사용됩니다.
-        - 멱등성 보장: 동일 turn_id가 이미 저장되어 있으면 중복 저장을 건너뜁니다.
+        - 멱등성 및 불완전 턴 복구: 동일 턴이 user+assistant 모두 저장되어 있으면 건너뛰고,
+          user 메시지만 남아 있는 고아 턴(orphaned turn) 재시도 시에는 누락된 assistant 메시지만 복구 저장합니다.
         """
         # 공통 turn_id를 생성하여 user/assistant 메시지를 하나의 턴으로 연결
         # 제공된 값이 없으면 새 UUID를 생성합니다 (하드코딩 없음)
@@ -534,42 +563,35 @@ Standalone Question:"""
         # assistant 메시지 ID — 피드백 대상 정확 매칭용
         effective_message_id = (message_id and message_id.strip()) or str(uuid.uuid4())
 
-        # [Idempotency] 안정적인 turn_id가 제공된 경우, 재시도 시 동일 턴이 중복 저장되는 것을 방지
-        if session_id:
-            try:
-                recent_messages = await self.chat_history_service.get_history(
-                    session_id, limit=50
-                )
-                if any(
-                    getattr(m, "turn_id", None) == effective_turn_id
-                    or (
-                        effective_message_id
-                        and getattr(m, "message_id", None) == effective_message_id
-                    )
-                    for m in recent_messages
-                ):
-                    logger.info(
-                        "[IDEMPOTENCY] Chat turn already committed for session %s (turn_id=%s), skipping duplicate save.",
-                        mask_pii_id(session_id),
-                        mask_pii_id(effective_turn_id),
-                    )
-                    return False
-            except Exception as e:
-                # 멱등성 검사 실패 시(Redis 일시 장애 등) 저장을 차단하지 않고 경고 후 저장 진행
-                logger.warning(
-                    "[IDEMPOTENCY] Failed to verify existing turn_id, proceeding with save: %s",
-                    e,
-                )
-
-        masked_query = self._mask_pii(query)
-        masked_content = self._mask_pii(full_content)
-
-        await self.chat_history_service.add_message(
+        user_saved, assistant_saved = await self._inspect_turn_commit_state(
             session_id,
-            "user",
-            masked_query,
-            turn_id=effective_turn_id,
+            effective_turn_id,
+            effective_message_id,
         )
+        if assistant_saved:
+            logger.info(
+                "[IDEMPOTENCY] Chat turn already committed for session %s (turn_id=%s), skipping duplicate save.",
+                mask_pii_id(session_id),
+                mask_pii_id(effective_turn_id),
+            )
+            return False
+
+        if user_saved:
+            logger.warning(
+                "[IDEMPOTENCY] Incomplete turn detected for session %s (turn_id=%s); repairing missing assistant response.",
+                mask_pii_id(session_id),
+                mask_pii_id(effective_turn_id),
+            )
+        else:
+            masked_query = self._mask_pii(query)
+            await self.chat_history_service.add_message(
+                session_id,
+                "user",
+                masked_query,
+                turn_id=effective_turn_id,
+            )
+
+        masked_content = self._mask_pii(full_content)
         await self.chat_history_service.add_message(
             session_id,
             "assistant",
@@ -682,6 +704,24 @@ Standalone Question:"""
                 message_id=message_id,
             )
 
+    def _record_ttft_if_needed(
+        self,
+        *,
+        ttft_recorded: bool,
+        start_time: float,
+        setup_duration: float,
+        user_id: str,
+    ) -> bool:
+        """첫 응답 토큰 발행 시 TTFT를 1회만 기록합니다."""
+        if not ttft_recorded:
+            _ = self._log_ttft_once(
+                start_time=start_time,
+                setup_duration=setup_duration,
+                user_id=user_id,
+            )
+            return True
+        return ttft_recorded
+
     def _handle_stream_event(
         self,
         *,
@@ -693,33 +733,42 @@ Standalone Question:"""
         user_id: str,
     ) -> Tuple[Optional[str], bool]:
         """단일 LangGraph stream 이벤트를 처리해 SSE 문자열과 갱신된 TTFT 플래그를 반환합니다."""
-        kind = event["event"]
+        kind = event.get("event")
         name = event.get("name")
 
         if name == "planner" and kind == "on_chain_end":
             return self._extract_sources_event(event), ttft_recorded
 
         if name == "responder" and kind == "on_chain_end":
-            if not full_content_list:
-                if fallback_answer := self._extract_responder_fallback(event):
-                    full_content_list.append(fallback_answer)
-                    return (
-                        self._format_sse_event("token", data=fallback_answer),
-                        ttft_recorded,
-                    )
+            fallback_answer, _ = extract_responder_fallback_from_event(
+                event,
+                has_streamed_tokens=bool(full_content_list),
+            )
+            if fallback_answer is not None:
+                ttft_recorded = self._record_ttft_if_needed(
+                    ttft_recorded=ttft_recorded,
+                    start_time=start_time,
+                    setup_duration=setup_duration,
+                    user_id=user_id,
+                )
+                # 일부 스트리밍 청크가 먼저 발행된 후 responder가 폴백으로 전환된 경우,
+                # 잘린 부분 청크 대신 완전한 폴백 응답이 히스토리에 저장되도록 교체합니다.
+                full_content_list[:] = [fallback_answer]
+                return (
+                    self._format_sse_event("token", data=fallback_answer),
+                    ttft_recorded,
+                )
             return None, ttft_recorded
 
         if kind == "on_chat_model_stream":
-            chunk = event["data"].get("chunk")
+            chunk = (event.get("data") or {}).get("chunk")
             if chunk and getattr(chunk, "content", None):
-                if not ttft_recorded:
-                    _ = self._log_ttft_once(
-                        start_time=start_time,
-                        setup_duration=setup_duration,
-                        user_id=user_id,
-                    )
-                    ttft_recorded = True
-
+                ttft_recorded = self._record_ttft_if_needed(
+                    ttft_recorded=ttft_recorded,
+                    start_time=start_time,
+                    setup_duration=setup_duration,
+                    user_id=user_id,
+                )
                 content_chunk = str(chunk.content)
                 full_content_list.append(content_chunk)
                 return (

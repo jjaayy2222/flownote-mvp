@@ -731,6 +731,7 @@ async def responder_node(state: AgentState) -> Dict[str, Any]:
     llm: Any = None
     final_messages: Optional[List[BaseMessage]] = None
     final_answer = ""
+    responder_failed = False
 
     try:
         # 서비스 조회 및 LLM 초기화(_get_llm에서 API 키 누락 시 ValueError 발생 가능)는
@@ -748,6 +749,7 @@ async def responder_node(state: AgentState) -> Dict[str, Any]:
             e,
             extra_metadata={"action": "responder_llm_setup"},
         )
+        responder_failed = True
         final_answer = (
             "죄송합니다, AI 서비스 설정 오류로 인해 답변을 생성할 수 없습니다. "
             "관리자에게 문의하거나 잠시 후 다시 시도해 주시기 바랍니다."
@@ -761,6 +763,7 @@ async def responder_node(state: AgentState) -> Dict[str, Any]:
             e,
             extra_metadata={"action": "responder_llm_setup"},
         )
+        responder_failed = True
         final_answer = (
             "죄송합니다, AI 서비스를 초기화하는 중 일시적인 오류가 발생했습니다. "
             "잠시 후 다시 시도해 주시기 바랍니다."
@@ -779,12 +782,14 @@ async def responder_node(state: AgentState) -> Dict[str, Any]:
             log_agent_error(
                 logger, "[Responder Node] LLM 네트워크/타임아웃 에러 발생", e
             )
+            responder_failed = True
             final_answer = (
                 "죄송합니다, 현재 트래픽이 많거나 서버와의 통신 중 지연이 발생했습니다. "
                 "잠시 후 다시 시도해 주시기 바랍니다."
             )
         except (ValueError, TypeError) as e:
             log_agent_error(logger, "[Responder Node] LLM 응답 파싱/검증 에러 발생", e)
+            responder_failed = True
             final_answer = (
                 "죄송합니다, AI 모델의 응답을 처리하는 중 오류가 발생했습니다. "
                 "잠시 후 다시 시도해 주시기 바랍니다."
@@ -799,6 +804,7 @@ async def responder_node(state: AgentState) -> Dict[str, Any]:
                 e,
                 extra_metadata={"action": "responder_llm_invoke"},
             )
+            responder_failed = True
             final_answer = (
                 "죄송합니다, 예상치 못한 내부 오류가 발생했습니다. "
                 "잠시 후 다시 시도해 주시기 바랍니다."
@@ -807,4 +813,5 @@ async def responder_node(state: AgentState) -> Dict[str, Any]:
     return {
         "messages": [AIMessage(content=final_answer)],
         "final_answer": final_answer,
+        "responder_failed": responder_failed,
     }
