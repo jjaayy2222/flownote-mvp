@@ -8,12 +8,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from langchain_core.messages import (  # type: ignore[import, import-untyped, reportMissingImports]
     AIMessage,
     HumanMessage,
+    SystemMessage,
 )
 
 from backend.agent.chat.nodes import (  # type: ignore[import, import-untyped, reportMissingImports]
     FALLBACK_THRESHOLD,
-    ROUTE_FALLBACK_SEARCH,
-    ROUTE_STANDARD_RAG,
+    PlannerResult,
     fallback_search_node,
     responder_node,
     router_edge,
@@ -28,12 +28,17 @@ from backend.api.models.shared import (  # type: ignore[import, import-untyped, 
 )
 
 # -------------------------------------------------------------------------
-# 시스템 규약 (Contracts): 노드 출력 포맷, 라우팅 식별자 및 테스트 상수
+# 시스템 규약 (Contracts): 노드 출력 포맷, 독립 라우팅 계약 및 테스트 상수
 # -------------------------------------------------------------------------
 # [검색 결과 (쿼리 길이: \d+자)] 패턴 (하드코딩 방지 및 재사용성 확보)
 PLANNER_HEADER_PATTERN = re.compile(r"\[검색 결과 \(쿼리 길이: \d+자\)\]")
 
-_ROUTE_RESPONDER = "responder"
+# graph.py 조건부 엣지 키 계약과 일치하는 독립 기대값 상수
+# (프로덕션 상수 ROUTE_*를 그대로 비교하면 상수 스왑 버그를 놓치므로 독립 선언)
+_EXPECTED_ROUTE_RESPONDER = "responder"
+_EXPECTED_ROUTE_STANDARD_RAG = "standard_rag"
+_EXPECTED_ROUTE_FALLBACK_SEARCH = "fallback_search"
+
 _TOOL_SEARCH_DOCUMENTS = "search_documents_tool"
 _TOOL_DEEP_WEB_SEARCH = "deep_web_search_tool"
 
@@ -44,6 +49,7 @@ _TEST_FEEDBACK_TS = "2026-01-01T00:00:00Z"
 
 _PLANNER_FAIL_SUBSTRING = "Planner 실행에 실패했습니다"
 _RESPONDER_FAIL_SUBSTRING = "오류가 발생했습니다"
+_RAW_EXC_SENTINEL = "internal_config_detail_must_not_leak"
 
 
 class TestChatAgent(unittest.IsolatedAsyncioTestCase):
@@ -51,7 +57,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
     채팅 에이전트의 노드 실행(standard_rag_node, fallback_search_node, responder_node) 및
     라우팅(router_edge) 로직을 검증하는 단위 테스트 클래스.
     모든 테스트는 독립성을 보장하기 위해 AgentState를 deepcopy하여 사용하며,
-    CI 환경에서의 디버깅 편의성을 위해 요약된 실패 메시지를 제공합니다.
+    노드 호출 전후 입력 상태 불변성과 서비스/LLM 설정 장애 시 폴백까지 함께 검증합니다.
     """
 
     def setUp(self) -> None:
@@ -106,14 +112,23 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         *,
         tool_calls: Optional[List[Dict[str, Any]]] = None,
         side_effect: Optional[Exception] = None,
+        get_llm_side_effect: Optional[Exception] = None,
+        get_service_side_effect: Optional[Exception] = None,
         response_content: str = "",
-    ) -> MagicMock:
+    ) -> tuple[MagicMock, MagicMock]:
         """ChatService 및 LLM 모킹 설정을 캡슐화한 헬퍼."""
+        if get_service_side_effect is not None:
+            mock_get_svc.side_effect = get_service_side_effect
+
         mock_svc = MagicMock()
         mock_llm = MagicMock()
         mock_get_svc.return_value = mock_svc
-        mock_svc._get_llm.return_value = mock_llm
         mock_svc._get_user_context_prompt_text.return_value = "User context summary."
+
+        if get_llm_side_effect is not None:
+            mock_svc._get_llm.side_effect = get_llm_side_effect
+        else:
+            mock_svc._get_llm.return_value = mock_llm
 
         llm_with_tools = MagicMock()
         if side_effect is not None:
@@ -129,7 +144,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             llm_with_tools.ainvoke = AsyncMock(return_value=mock_llm_response)
 
         mock_llm.bind_tools.return_value = llm_with_tools
-        return mock_svc
+        return mock_svc, mock_llm
 
     def _summarize_messages(self, messages: List[Any], limit: int = 5) -> str:
         """대규모 메시지 리스트를 디버깅용으로 요약하여 반환 (가독성 증대 및 로그 오염 방지)."""
@@ -147,13 +162,14 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         return prefix + " -> ".join(summary)
 
     def _assert_search_context_structure(
-        self, context: str, expected_content_keyword: str
+        self, context: str, query_keyword: str, expected_content_keyword: str
     ) -> None:
-        """검색 노드의 검색 결과 포맷이 시스템 규칙(정규식 패턴)을 따르는지 검증."""
+        """검색 노드의 검색 결과 포맷이 시스템 규칙(정규식 패턴 및 쿼리 길이)을 따르는지 검증."""
         self.assertIsNotNone(
             PLANNER_HEADER_PATTERN.search(context),
             f"검색 결과 헤더 포맷이 올바르지 않습니다. got={context!r}",
         )
+        self.assertIn(f"[검색 결과 (쿼리 길이: {len(query_keyword)}자)]", context)
         self.assertIn(
             expected_content_keyword,
             context,
@@ -173,7 +189,9 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         )
 
         ans_messages = result.get("messages", [])
-        self.assertTrue(len(ans_messages) > 0, "결과 메시지 리스트가 비어있습니다.")
+        self.assertEqual(
+            len(ans_messages), 1, "응답 메시지 리스트 길이가 1이 아닙니다."
+        )
 
         # [Strict Check] any() 대신 '마지막' 메시지를 타겟팅하여 오탐 방지 (Future-proofing)
         last_msg = ans_messages[-1]
@@ -192,7 +210,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
 
     async def _run_and_verify_search_node_success(
         self,
-        node_fn: Callable[[AgentState], Awaitable[Any]],
+        node_fn: Callable[[AgentState], Awaitable[PlannerResult]],
         mock_tool: MagicMock,
         mock_get_svc: MagicMock,
         *,
@@ -208,7 +226,9 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             "args": {"query": query_keyword},
             "id": _TEST_CALL_ID,
         }
-        self._configure_llm_service_mock(mock_get_svc, tool_calls=[tool_call])
+        mock_svc, mock_llm = self._configure_llm_service_mock(
+            mock_get_svc, tool_calls=[tool_call]
+        )
         mock_tool.ainvoke = AsyncMock(
             return_value={
                 "context": tool_context,
@@ -223,10 +243,17 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             query="보고서 관련 내용을 알려줘",
             search_context=existing_search_context,
         )
+        state_snapshot = copy.deepcopy(state)
         result = await node_fn(state)
 
+        self.assertEqual(state, state_snapshot)
+        mock_svc._get_llm.assert_called_once_with(streaming=False)
+        mock_llm.bind_tools.assert_called_once_with([mock_tool])
+
         search_context = result.get("search_context", "")
-        self._assert_search_context_structure(search_context, tool_context)
+        self._assert_search_context_structure(
+            search_context, query_keyword, tool_context
+        )
         if expect_existing_context_retained:
             self.assertIn(existing_search_context, search_context)
         else:
@@ -239,62 +266,102 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
 
     async def _run_and_verify_search_node_failure(
         self,
-        node_fn: Callable[[AgentState], Awaitable[Any]],
+        node_fn: Callable[[AgentState], Awaitable[PlannerResult]],
         mock_get_svc: MagicMock,
         *,
-        exc: Exception,
+        side_effect: Optional[Exception] = None,
+        get_llm_side_effect: Optional[Exception] = None,
+        get_service_side_effect: Optional[Exception] = None,
         expected_context: str = "",
         initial_context: str = "",
     ) -> None:
-        """검색 노드 예외 발생 시 Fail-safe 및 상태 격리를 검증하는 헬퍼."""
-        self._configure_llm_service_mock(mock_get_svc, side_effect=exc)
+        """검색 노드 예외 발생 시 Fail-safe, 비오염 및 입력 상태 불변성을 검증하는 헬퍼."""
+        self._configure_llm_service_mock(
+            mock_get_svc,
+            side_effect=side_effect,
+            get_llm_side_effect=get_llm_side_effect,
+            get_service_side_effect=get_service_side_effect,
+        )
         state = self._build_state(
             query="실패 복원력 테스트 질의",
             search_context=initial_context,
         )
+        state_snapshot = copy.deepcopy(state)
 
         result = await node_fn(state)
 
+        self.assertEqual(state, state_snapshot)
         self.assertTrue(result.get("planner_failed"))
-        self.assertIn(
-            _PLANNER_FAIL_SUBSTRING,
-            str(result.get("planner_error_message", "")),
-        )
+        error_message = str(result.get("planner_error_message", ""))
+        self.assertIn(_PLANNER_FAIL_SUBSTRING, error_message)
+        self.assertNotIn(_RAW_EXC_SENTINEL, error_message)
         self.assertEqual(result.get("search_context"), expected_context)
         self.assertEqual(result.get("source_documents"), [])
 
+    async def _run_and_verify_responder_failure(
+        self,
+        mock_get_svc: MagicMock,
+        *,
+        side_effect: Optional[Exception] = None,
+        get_llm_side_effect: Optional[Exception] = None,
+    ) -> None:
+        """responder_node 실패 시 폴백 응답, 원문 예외 비노출 및 입력 상태 불변성을 검증하는 헬퍼."""
+        self._configure_llm_service_mock(
+            mock_get_svc,
+            side_effect=side_effect,
+            get_llm_side_effect=get_llm_side_effect,
+        )
+        state = self._build_state(query="답변 생성 오류 테스트")
+        state_snapshot = copy.deepcopy(state)
+
+        result = await responder_node(state)
+
+        self.assertEqual(state, state_snapshot)
+        self._assert_responder_wiring(result, _RESPONDER_FAIL_SUBSTRING)
+        self.assertNotIn(_RAW_EXC_SENTINEL, str(result.get("final_answer", "")))
+
     # -------------------------------------------------------------------------
-    # 1. Router Edge Tests (Scenario Check)
+    # 1. Router Edge Tests (Independent Route Contract Verification)
     # -------------------------------------------------------------------------
     def test_router_greeting_scenario(self) -> None:
         """일상 대화(인사) 시 responder로 라우팅되는지 확인."""
         state = self._build_state(query="안녕! 반가워.")
-        self.assertEqual(router_edge(state), _ROUTE_RESPONDER)
+        self.assertEqual(router_edge(state), _EXPECTED_ROUTE_RESPONDER)
 
     def test_router_empty_messages_scenario(self) -> None:
         """메시지가 비어 있을 때 responder로 안전하게 라우팅되는지 확인."""
         state = self._build_state(query=None)
-        self.assertEqual(router_edge(state), _ROUTE_RESPONDER)
+        self.assertEqual(router_edge(state), _EXPECTED_ROUTE_RESPONDER)
 
     def test_router_query_scenario(self) -> None:
-        """지식 검색이 필요한 질문 시 기본 standard_rag로 라우팅되는지 확인."""
+        """지식 검색이 필요한 질문 시 독립 기대값 standard_rag로 라우팅되는지 확인."""
         state = self._build_state(query="오늘의 업무 보고서 내용을 알려줘.")
-        self.assertEqual(router_edge(state), ROUTE_STANDARD_RAG)
+        self.assertEqual(router_edge(state), _EXPECTED_ROUTE_STANDARD_RAG)
 
     def test_router_complex_reasoning_scenario(self) -> None:
         """복잡한 추론이 필요한 질문 시 standard_rag로 라우팅되는지 확인."""
         state = self._build_state(
             query="지난주 판매 데이터를 분석해서 이번주 전략을 세워줘."
         )
-        self.assertEqual(router_edge(state), ROUTE_STANDARD_RAG)
+        self.assertEqual(router_edge(state), _EXPECTED_ROUTE_STANDARD_RAG)
+
+    def test_router_negative_feedback_below_threshold_scenario(self) -> None:
+        """부정 피드백이 임계치 미만일 때는 standard_rag를 유지하는지 확인."""
+        state = self._build_state(
+            query="프로젝트 A 최신 일정을 알려줘.",
+            feedback_history=self._build_negative_feedback_history(
+                FALLBACK_THRESHOLD - 1
+            ),
+        )
+        self.assertEqual(router_edge(state), _EXPECTED_ROUTE_STANDARD_RAG)
 
     def test_router_negative_feedback_fallback_scenario(self) -> None:
-        """최근 부정 피드백이 임계치 이상 누적되면 fallback_search로 라우팅되는지 확인."""
+        """최근 부정 피드백이 임계치 이상 누적되면 독립 기대값 fallback_search로 라우팅되는지 확인."""
         state = self._build_state(
             query="프로젝트 A 최신 일정을 알려줘.",
             feedback_history=self._build_negative_feedback_history(FALLBACK_THRESHOLD),
         )
-        self.assertEqual(router_edge(state), ROUTE_FALLBACK_SEARCH)
+        self.assertEqual(router_edge(state), _EXPECTED_ROUTE_FALLBACK_SEARCH)
 
     # -------------------------------------------------------------------------
     # 2. Node Execution & State Transition Tests (Mock LLM)
@@ -337,10 +404,12 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
     async def test_search_nodes_empty_messages_early_return(
         self, mock_get_svc: MagicMock
     ) -> None:
-        """메시지가 비어 있을 때 LLM 호출 없이 초기 상태를 반환하는지 검증."""
+        """메시지가 비어 있을 때 LLM 호출 없이 초기 상태를 반환하고 입력 상태를 변경하지 않는지 검증."""
         empty_state = self._build_state(query=None)
+        state_snapshot = copy.deepcopy(empty_state)
         for node_fn in (standard_rag_node, fallback_search_node):
             result = await node_fn(empty_state)
+            self.assertEqual(empty_state, state_snapshot)
             self.assertEqual(result.get("search_context"), "")
             self.assertFalse(result.get("planner_failed"))
             self.assertEqual(result.get("source_documents"), [])
@@ -350,11 +419,26 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
     async def test_standard_rag_node_failure_handling(
         self, mock_get_svc: MagicMock
     ) -> None:
-        """standard_rag_node 장애 시 Fail-safe가 작동하며 기존 문맥이 보존되는지 검증."""
+        """standard_rag_node 호출 장애 시 Fail-safe가 작동하며 기존 문맥이 보존되는지 검증."""
         await self._run_and_verify_search_node_failure(
             standard_rag_node,
             mock_get_svc,
-            exc=RuntimeError("API Connection Error"),
+            side_effect=RuntimeError("API Connection Error"),
+            expected_context="보존될 기존 문맥",
+            initial_context="보존될 기존 문맥",
+        )
+
+    @patch("backend.agent.chat.nodes.get_chat_service")
+    async def test_standard_rag_node_llm_setup_failure_handling(
+        self, mock_get_svc: MagicMock
+    ) -> None:
+        """API 키 누락 등으로 _get_llm()이 ValueError를 발생시켜도 예외가 탈출하지 않는지 검증."""
+        await self._run_and_verify_search_node_failure(
+            standard_rag_node,
+            mock_get_svc,
+            get_llm_side_effect=ValueError(
+                f"OpenAI API key missing ({_RAW_EXC_SENTINEL})"
+            ),
             expected_context="보존될 기존 문맥",
             initial_context="보존될 기존 문맥",
         )
@@ -367,7 +451,22 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         await self._run_and_verify_search_node_failure(
             fallback_search_node,
             mock_get_svc,
-            exc=TimeoutError("Request timed out"),
+            side_effect=TimeoutError("Request timed out"),
+            expected_context="",
+            initial_context="격리되어야 할 이전 RAG 문맥",
+        )
+
+    @patch("backend.agent.chat.nodes.get_chat_service")
+    async def test_fallback_search_node_service_setup_failure_handling(
+        self, mock_get_svc: MagicMock
+    ) -> None:
+        """get_chat_service() 초기화 실패 시에도 fallback_search_node가 폴백을 반환하는지 검증."""
+        await self._run_and_verify_search_node_failure(
+            fallback_search_node,
+            mock_get_svc,
+            get_service_side_effect=RuntimeError(
+                f"Service init failed ({_RAW_EXC_SENTINEL})"
+            ),
             expected_context="",
             initial_context="격리되어야 할 이전 RAG 문맥",
         )
@@ -376,28 +475,46 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
     async def test_responder_node_state_transition(
         self, mock_get_svc: MagicMock
     ) -> None:
-        """responder_node의 배선 및 답변 생성 무결성 검증."""
+        """responder_node의 배선, 시스템 프롬프트 컨텍스트 전달 및 입력 상태 불변성 검증."""
         llm_output = "보고서에 따르면 프로젝트 A가 진행 중입니다."
-        self._configure_llm_service_mock(mock_get_svc, response_content=llm_output)
+        mock_svc, mock_llm = self._configure_llm_service_mock(
+            mock_get_svc, response_content=llm_output
+        )
 
         state = self._build_state(
             query="보고서 알려줘", search_context="프로젝트 A 진행 중."
         )
+        state_snapshot = copy.deepcopy(state)
         result = await responder_node(state)
+
+        self.assertEqual(state, state_snapshot)
+        mock_svc._get_llm.assert_called_once_with(streaming=True)
+        passed_messages = mock_llm.ainvoke.call_args.args[0]
+        self.assertIsInstance(passed_messages[0], SystemMessage)
+        self.assertIn("프로젝트 A 진행 중.", passed_messages[0].content)
         self._assert_responder_wiring(result, llm_output)
 
     @patch("backend.agent.chat.nodes.get_chat_service")
     async def test_responder_node_failure_fallback(
         self, mock_get_svc: MagicMock
     ) -> None:
-        """responder_node에서 LLM 예외 발생 시 크래시 대신 안내 문구를 반환하는지 검증."""
-        self._configure_llm_service_mock(
-            mock_get_svc, side_effect=RuntimeError("Unexpected model error")
+        """responder_node에서 LLM 호출 예외 발생 시 폴백 문구를 반환하는지 검증."""
+        await self._run_and_verify_responder_failure(
+            mock_get_svc,
+            side_effect=RuntimeError(f"Unexpected model error ({_RAW_EXC_SENTINEL})"),
         )
 
-        state = self._build_state(query="답변 생성 오류 테스트")
-        result = await responder_node(state)
-        self._assert_responder_wiring(result, _RESPONDER_FAIL_SUBSTRING)
+    @patch("backend.agent.chat.nodes.get_chat_service")
+    async def test_responder_node_llm_setup_failure_fallback(
+        self, mock_get_svc: MagicMock
+    ) -> None:
+        """responder_node에서 _get_llm()이 ValueError를 발생시켜도 폴백 응답을 반환하는지 검증."""
+        await self._run_and_verify_responder_failure(
+            mock_get_svc,
+            get_llm_side_effect=ValueError(
+                f"OpenAI API key missing ({_RAW_EXC_SENTINEL})"
+            ),
+        )
 
 
 if __name__ == "__main__":

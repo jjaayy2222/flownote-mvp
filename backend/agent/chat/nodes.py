@@ -339,16 +339,18 @@ async def _run_search_agent(
     """
     LLM에 도구 호출 권한을 부여하고, 도구를 실행하여 search_context를 반환하는 오케스트레이션 헬퍼.
     """
-    chat_svc = get_chat_service()
-    llm = chat_svc._get_llm(streaming=False)
-    llm_with_tools = llm.bind_tools([search_tool])
-
     ctx_parts: List[str] = [base_context] if base_context else []
     planner_failed = False
     planner_error_message = ""
     source_documents: List[dict] = []
 
     try:
+        # 서비스 조회 및 LLM 초기화(_get_llm에서 API 키 누락 시 ValueError 발생 가능)도
+        # 폴백 핸들링 범위 안에 포함하여 설정 오류가 요청 전체를 크래시하지 않도록 보호합니다.
+        chat_svc = get_chat_service()
+        llm = chat_svc._get_llm(streaming=False)
+        llm_with_tools = llm.bind_tools([search_tool])
+
         response = await llm_with_tools.ainvoke(plan_messages)
         typed_response = cast(AIMessage, response)
 
@@ -696,17 +698,19 @@ async def responder_node(state: AgentState) -> Dict[str, Any]:
             extra={"reason": planner_error_msg},
         )
 
-    messages = state.get("messages", [])
+    messages = state.get("messages") or []
     user_id: str = _ensure_str(state.get("user_id", "default_user") or "default_user")
 
-    chat_svc = get_chat_service()
-    user_context_msg = chat_svc._get_user_context_prompt_text(user_id)
-    sys_msg = _build_responder_system_message(user_context_msg, context)
-
-    llm = chat_svc._get_llm(streaming=True)
-    final_messages = [sys_msg] + messages
-
     try:
+        # 서비스 조회 및 LLM 초기화(_get_llm에서 API 키 누락 시 ValueError 발생 가능)를
+        # 폴백 핸들링에 포함해 설정 장애 시에도 안전한 폴백 응답을 반환합니다.
+        chat_svc = get_chat_service()
+        user_context_msg = chat_svc._get_user_context_prompt_text(user_id)
+        sys_msg = _build_responder_system_message(user_context_msg, context)
+
+        llm = chat_svc._get_llm(streaming=True)
+        final_messages = [sys_msg] + list(messages)
+
         response = await llm.ainvoke(final_messages)
         typed_response = cast(AIMessage, response)
         final_answer: str = (
