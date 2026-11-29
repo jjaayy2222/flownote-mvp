@@ -21,30 +21,30 @@ from typing import (
 if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph  # type: ignore[import, import-untyped]
 
-from langchain_core.callbacks.manager import (  # type: ignore[import, import-untyped, reportMissingImports]
-    CallbackManagerForRetrieverRun,
+from langchain_core.callbacks.manager import (
+    CallbackManagerForRetrieverRun,  # type: ignore[import, import-untyped, reportMissingImports]
 )
-from langchain_core.documents import (  # type: ignore[import, import-untyped, reportMissingImports]
-    Document,
+from langchain_core.documents import (
+    Document,  # type: ignore[import, import-untyped, reportMissingImports]
 )
-from langchain_core.output_parsers import (  # type: ignore[import, import-untyped, reportMissingImports]
-    StrOutputParser,
+from langchain_core.output_parsers import (
+    StrOutputParser,  # type: ignore[import, import-untyped, reportMissingImports]
 )
 from langchain_core.prompts import (  # type: ignore[import, import-untyped, reportMissingImports]
     ChatPromptTemplate,
     HumanMessagePromptTemplate,
     SystemMessagePromptTemplate,
 )
-from langchain_core.retrievers import (  # type: ignore[import, import-untyped, reportMissingImports]
-    BaseRetriever,
+from langchain_core.retrievers import (
+    BaseRetriever,  # type: ignore[import, import-untyped, reportMissingImports]
 )
 
-from backend.agent.chat.state import (  # type: ignore[import, import-untyped]
-    FeedbackEntry,
+from backend.agent.chat.state import (
+    FeedbackEntry,  # type: ignore[import, import-untyped]
 )
 from backend.agent.error_utils import log_agent_error
-from backend.api.models import (  # type: ignore[import, import-untyped, reportMissingImports]
-    ChatMessage,
+from backend.api.models import (
+    ChatMessage,  # type: ignore[import, import-untyped, reportMissingImports]
 )
 from backend.services.chat_history_service import (  # type: ignore[import, import-untyped, reportMissingImports]
     ChatHistoryService,
@@ -54,11 +54,11 @@ from backend.services.hybrid_search_service import (  # type: ignore[import, imp
     HybridSearchService,
     get_hybrid_search_service,
 )
-from backend.services.onboarding_service import (  # type: ignore[import, import-untyped, reportMissingImports]
-    OnboardingService,
+from backend.services.onboarding_service import (
+    OnboardingService,  # type: ignore[import, import-untyped, reportMissingImports]
 )
-from backend.utils import (  # type: ignore[import, import-untyped, reportMissingImports]
-    mask_pii_id,
+from backend.utils import (
+    mask_pii_id,  # type: ignore[import, import-untyped, reportMissingImports]
 )
 
 logger = logging.getLogger(__name__)
@@ -200,8 +200,8 @@ class ChatService:
 
         import os
 
-        from langchain_openai import (  # type: ignore[import, import-untyped, reportMissingImports]
-            ChatOpenAI,
+        from langchain_openai import (
+            ChatOpenAI,  # type: ignore[import, import-untyped, reportMissingImports]
         )
 
         # 기본 OPENAI_API_KEY가 없는 환경이므로 .env의 커스텀 환경변수를 명시적으로 주입
@@ -469,8 +469,8 @@ Standalone Question:"""
             "feedback_history": feedback_history,
         }
 
-        from backend.agent.chat.graph import (  # type: ignore[import, import-untyped, reportMissingImports]
-            create_chat_workflow,
+        from backend.agent.chat.graph import (
+            create_chat_workflow,  # type: ignore[import, import-untyped, reportMissingImports]
         )
 
         agent_graph = create_chat_workflow(checkpointer=None)
@@ -495,6 +495,21 @@ Standalone Question:"""
             _, sources_payload = self._dedupe_and_build_sources(source_docs)
             if sources_payload:
                 return self._format_sse_event("sources", data=sources_payload)
+        return None
+
+    def _extract_responder_fallback(self, event: Any) -> Optional[str]:
+        """Responder 노드 완료 이벤트에서 스트리밍되지 않은 폴백 응답 텍스트를 추출합니다."""
+        if not isinstance(event, dict):
+            return None
+        data = event.get("data")
+        if not isinstance(data, dict):
+            return None
+        responder_output = data.get("output")
+        if not isinstance(responder_output, dict):
+            return None
+        final_answer = responder_output.get("final_answer")
+        if isinstance(final_answer, str) and final_answer.strip():
+            return final_answer
         return None
 
     async def _save_chat_history(
@@ -627,27 +642,16 @@ Standalone Question:"""
 
         try:
             async for event in agent_graph.astream_events(initial_state, version="v2"):
-                kind = event["event"]
-                name = event.get("name")
-
-                if name == "planner" and kind == "on_chain_end":
-                    if sources_event := self._extract_sources_event(event):
-                        yield sources_event
-
-                elif kind == "on_chat_model_stream":
-                    chunk = event["data"].get("chunk")
-                    if chunk and getattr(chunk, "content", None):
-                        if not ttft_recorded:
-                            _ = self._log_ttft_once(
-                                start_time=start_time,
-                                setup_duration=setup_duration,
-                                user_id=user_id,
-                            )
-                            ttft_recorded = True
-
-                        content_chunk = str(chunk.content)
-                        full_content_list.append(content_chunk)
-                        yield self._format_sse_event("token", data=content_chunk)
+                sse_event, ttft_recorded = self._handle_stream_event(
+                    event=event,
+                    full_content_list=full_content_list,
+                    ttft_recorded=ttft_recorded,
+                    start_time=start_time,
+                    setup_duration=setup_duration,
+                    user_id=user_id,
+                )
+                if sse_event is not None:
+                    yield sse_event
 
             # 예외 없이 for 루프를 완전히 소진한 경우에만 완료로 간주
             stream_completed = True
@@ -657,63 +661,136 @@ Standalone Question:"""
             logger.warning("[OBS] Chat stream locally cancelled by user disconnect.")
             raise
         except Exception as exc:
-            log_agent_error(
-                logger,
-                "[OBS] Trace 500: Error during RAG chat streaming pipeline",
-                exc,
-                extra_metadata={
-                    "user_id_hash": mask_pii_id(user_id),
-                    "session_id_hash": mask_pii_id(session_id),
-                    "error_type": type(exc).__name__,
-                },
-                include_traceback=True,
+            self._log_stream_error(
+                exc=exc,
+                user_id=user_id,
+                session_id=session_id,
+                partial_token_count=len(full_content_list),
             )
-            # stream_completed는 False로 유지 — 부분 답변을 커밋하지 않음
-            if full_content_list:
-                # 재시도 시 동일 stable_turn_id로 완전한 답변을 저장할 수 있도록
-                # 부분 턴은 커밋하지 않고 경고 로그만 기록합니다.
-                logger.warning(
-                    "[STREAM_INTEGRITY] Stream failed after partial content (%d tokens). "
-                    "Discarding partial turn to allow clean retry commit.",
-                    len(full_content_list),
-                    extra={
-                        "session_id_hash": mask_pii_id(session_id),
-                        "partial_token_count": len(full_content_list),
-                    },
-                )
             yield self._format_sse_event(
                 "error",
                 message="서버 내부 오류가 발생했습니다. 잠시 후 다시 시도해주세요.",
             )
 
         if not is_cancelled and stream_completed:
-            if session_id and full_content_list:
-                full_content = "".join(full_content_list)
-                # 안정적인 요청 식별자(turn_id 또는 request_id)가 제공되면 이를 우선 사용하고,
-                # 없을 경우 새 UUID를 생성합니다.
-                # 이를 통해 클라이언트 재시도 시 새 ID가 발급되어 중복 턴이 생성되는 문제를 방지합니다 (멱등성 보장).
-                stable_turn_id = (
-                    (turn_id and turn_id.strip())
-                    or (request_id and request_id.strip())
-                    or str(uuid.uuid4())
+            yield await self._finalize_stream_done_event(
+                full_content_list=full_content_list,
+                session_id=session_id,
+                query=query,
+                request_id=request_id,
+                turn_id=turn_id,
+                message_id=message_id,
+            )
+
+    def _handle_stream_event(
+        self,
+        *,
+        event: Any,
+        full_content_list: List[str],
+        ttft_recorded: bool,
+        start_time: float,
+        setup_duration: float,
+        user_id: str,
+    ) -> Tuple[Optional[str], bool]:
+        """단일 LangGraph stream 이벤트를 처리해 SSE 문자열과 갱신된 TTFT 플래그를 반환합니다."""
+        kind = event["event"]
+        name = event.get("name")
+
+        if name == "planner" and kind == "on_chain_end":
+            return self._extract_sources_event(event), ttft_recorded
+
+        if name == "responder" and kind == "on_chain_end":
+            if not full_content_list:
+                if fallback_answer := self._extract_responder_fallback(event):
+                    full_content_list.append(fallback_answer)
+                    return (
+                        self._format_sse_event("token", data=fallback_answer),
+                        ttft_recorded,
+                    )
+            return None, ttft_recorded
+
+        if kind == "on_chat_model_stream":
+            chunk = event["data"].get("chunk")
+            if chunk and getattr(chunk, "content", None):
+                if not ttft_recorded:
+                    _ = self._log_ttft_once(
+                        start_time=start_time,
+                        setup_duration=setup_duration,
+                        user_id=user_id,
+                    )
+                    ttft_recorded = True
+
+                content_chunk = str(chunk.content)
+                full_content_list.append(content_chunk)
+                return (
+                    self._format_sse_event("token", data=content_chunk),
+                    ttft_recorded,
                 )
-                # assistant_message_id도 클라이언트 지정값이 없으면 session_id와 stable_turn_id로부터
-                # 결정적(deterministic) UUID5를 생성하여 재시도 시에도 동일한 message_id가 유지되도록 합니다.
-                assistant_message_id = (message_id and message_id.strip()) or str(
-                    uuid.uuid5(uuid.NAMESPACE_OID, f"{session_id}:{stable_turn_id}")
-                )
-                await self._save_chat_history(
-                    session_id,
-                    query,
-                    full_content,
-                    message_id=assistant_message_id,
-                    turn_id=stable_turn_id,
-                )
-                # done 이벤트에 assistant_message_id를 포함해 프론트엔드가
-                # 피드백 제출 시 정확한 message_id를 사용할 수 있도록 합니다.
-                yield self._format_sse_event("done", message_id=assistant_message_id)
-            else:
-                yield self._format_sse_event("done")
+
+        return None, ttft_recorded
+
+    def _log_stream_error(
+        self,
+        *,
+        exc: Exception,
+        user_id: str,
+        session_id: Optional[str],
+        partial_token_count: int,
+    ) -> None:
+        """스트림 파이프라인 오류 및 부분 응답 폐기 경고를 구조화 로깅합니다."""
+        log_agent_error(
+            logger,
+            "[OBS] Trace 500: Error during RAG chat streaming pipeline",
+            exc,
+            extra_metadata={
+                "user_id_hash": mask_pii_id(user_id),
+                "session_id_hash": mask_pii_id(session_id),
+                "error_type": type(exc).__name__,
+            },
+            include_traceback=True,
+        )
+        if partial_token_count:
+            logger.warning(
+                "[STREAM_INTEGRITY] Stream failed after partial content (%d tokens). "
+                "Discarding partial turn to allow clean retry commit.",
+                partial_token_count,
+                extra={
+                    "session_id_hash": mask_pii_id(session_id),
+                    "partial_token_count": partial_token_count,
+                },
+            )
+
+    async def _finalize_stream_done_event(
+        self,
+        *,
+        full_content_list: List[str],
+        session_id: Optional[str],
+        query: str,
+        request_id: Optional[str],
+        turn_id: Optional[str],
+        message_id: Optional[str],
+    ) -> str:
+        """스트림 정상 완료 시 대화 이력을 멱등 저장하고 done SSE 이벤트를 반환합니다."""
+        if not (session_id and full_content_list):
+            return self._format_sse_event("done")
+
+        full_content = "".join(full_content_list)
+        stable_turn_id = (
+            (turn_id and turn_id.strip())
+            or (request_id and request_id.strip())
+            or str(uuid.uuid4())
+        )
+        assistant_message_id = (message_id and message_id.strip()) or str(
+            uuid.uuid5(uuid.NAMESPACE_OID, f"{session_id}:{stable_turn_id}")
+        )
+        await self._save_chat_history(
+            session_id,
+            query,
+            full_content,
+            message_id=assistant_message_id,
+            turn_id=stable_turn_id,
+        )
+        return self._format_sse_event("done", message_id=assistant_message_id)
 
 
 @lru_cache(maxsize=None)

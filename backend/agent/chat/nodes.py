@@ -5,7 +5,7 @@ import numbers
 import re
 from collections.abc import Mapping, Sequence
 from itertools import islice
-from typing import Any, Dict, List, Literal, TypedDict, cast
+from typing import Any, Dict, List, Literal, Optional, TypedDict, cast
 
 from langchain_core.messages import (  # type: ignore[import, import-untyped, reportMissingImports]
     AIMessage,
@@ -13,8 +13,8 @@ from langchain_core.messages import (  # type: ignore[import, import-untyped, re
     SystemMessage,
 )
 
-from backend.agent.chat.state import (  # type: ignore[import, import-untyped, reportMissingImports]
-    AgentState,
+from backend.agent.chat.state import (
+    AgentState,  # type: ignore[import, import-untyped, reportMissingImports]
 )
 from backend.agent.chat.tools import (  # type: ignore[import, import-untyped, reportMissingImports]
     deep_web_search_tool,
@@ -24,11 +24,11 @@ from backend.agent.error_utils import (  # type: ignore[import, import-untyped, 
     is_system_error,
     log_agent_error,
 )
-from backend.api.models.shared import (  # type: ignore[import, import-untyped, reportMissingImports]
-    RATING_DOWN,
+from backend.api.models.shared import (
+    RATING_DOWN,  # type: ignore[import, import-untyped, reportMissingImports]
 )
-from backend.services.chat_service import (  # type: ignore[import, import-untyped, reportMissingImports]
-    get_chat_service,
+from backend.services.chat_service import (
+    get_chat_service,  # type: ignore[import, import-untyped, reportMissingImports]
 )
 
 logger = logging.getLogger(__name__)
@@ -344,55 +344,82 @@ async def _run_search_agent(
     planner_error_message = ""
     source_documents: List[dict] = []
 
+    llm_with_tools: Any = None
     try:
-        # 서비스 조회 및 LLM 초기화(_get_llm에서 API 키 누락 시 ValueError 발생 가능)도
-        # 폴백 핸들링 범위 안에 포함하여 설정 오류가 요청 전체를 크래시하지 않도록 보호합니다.
+        # 서비스 조회 및 LLM 초기화(_get_llm에서 API 키 누락 시 ValueError 발생 가능)는
+        # 응답 파싱/검증 오류와 구분하여 설정/초기화 오류로 별도 처리합니다.
         chat_svc = get_chat_service()
         llm = chat_svc._get_llm(streaming=False)
         llm_with_tools = llm.bind_tools([search_tool])
-
-        response = await llm_with_tools.ainvoke(plan_messages)
-        typed_response = cast(AIMessage, response)
-
-        if hasattr(typed_response, "tool_calls") and typed_response.tool_calls:
-            logger.info(
-                "[Planner] LLM이 도구 호출을 결정했습니다.",
-                extra={"tool_call_count": len(typed_response.tool_calls)},
-            )
-            for tool_call in typed_response.tool_calls:
-                await _process_single_tool_call(
-                    tool_call,
-                    search_tool,
-                    expected_tool_name,
-                    ctx_parts,
-                    source_documents,
-                )
-        else:
-            logger.info("[Planner] LLM이 도구 없이 자체 판단 가능으로 결론내렸습니다.")
-    except (TimeoutError, ConnectionError) as e:
-        log_agent_error(logger, "[Planner] LLM 네트워크/타임아웃 에러 발생", e)
-        planner_failed = True
-        planner_error_message = "네트워크/통신 오류로 인해 Planner 실행에 실패했습니다. 기본 응답을 시도합니다."
     except (ValueError, TypeError) as e:
-        log_agent_error(logger, "[Planner] LLM 응답 파싱/검증 에러 발생", e)
+        log_agent_error(
+            logger,
+            "[Planner] LLM 설정/초기화 오류 발생",
+            e,
+            extra_metadata={"action": "planner_llm_setup"},
+        )
         planner_failed = True
         planner_error_message = (
-            "파싱 오류로 인해 Planner 실행에 실패했습니다. 기본 응답을 시도합니다."
+            "LLM 설정 오류로 인해 Planner 실행에 실패했습니다. 기본 응답을 시도합니다."
         )
     except Exception as e:
         if is_system_error(e):
             raise
-        # [Last-Resort] 위에서 명시적으로 설정한 예외 이외의 예상치 못한 런타임 오류 방어름
-        # (LangChain 프로바이더 전용 예외 등)
-        # 에이전트가 크래시되지 않고 우아하게 성능 저하(Graceful Degradation)하도록 보장
         log_agent_error(
             logger,
-            "[Planner] 예상치 못한 런타임 오류 발생 (Last-Resort Handler)",
+            "[Planner] LLM 서비스 초기화 중 예상치 못한 오류 발생",
             e,
-            extra_metadata={"action": "planner_llm_invoke"},
+            extra_metadata={"action": "planner_llm_setup"},
         )
         planner_failed = True
-        planner_error_message = "예상치 못한 오류로 인해 Planner 실행에 실패했습니다. 기본 응답을 시도합니다."
+        planner_error_message = "AI 서비스 초기화 오류로 인해 Planner 실행에 실패했습니다. 기본 응답을 시도합니다."
+
+    if not planner_failed and llm_with_tools is not None:
+        try:
+            response = await llm_with_tools.ainvoke(plan_messages)
+            typed_response = cast(AIMessage, response)
+
+            if hasattr(typed_response, "tool_calls") and typed_response.tool_calls:
+                logger.info(
+                    "[Planner] LLM이 도구 호출을 결정했습니다.",
+                    extra={"tool_call_count": len(typed_response.tool_calls)},
+                )
+                for tool_call in typed_response.tool_calls:
+                    await _process_single_tool_call(
+                        tool_call,
+                        search_tool,
+                        expected_tool_name,
+                        ctx_parts,
+                        source_documents,
+                    )
+            else:
+                logger.info(
+                    "[Planner] LLM이 도구 없이 자체 판단 가능으로 결론내렸습니다."
+                )
+        except (TimeoutError, ConnectionError) as e:
+            log_agent_error(logger, "[Planner] LLM 네트워크/타임아웃 에러 발생", e)
+            planner_failed = True
+            planner_error_message = "네트워크/통신 오류로 인해 Planner 실행에 실패했습니다. 기본 응답을 시도합니다."
+        except (ValueError, TypeError) as e:
+            log_agent_error(logger, "[Planner] LLM 응답 파싱/검증 에러 발생", e)
+            planner_failed = True
+            planner_error_message = (
+                "파싱 오류로 인해 Planner 실행에 실패했습니다. 기본 응답을 시도합니다."
+            )
+        except Exception as e:
+            if is_system_error(e):
+                raise
+            # [Last-Resort] 위에서 명시적으로 설정한 예외 이외의 예상치 못한 런타임 오류 방어
+            # (LangChain 프로바이더 전용 예외 등)
+            # 에이전트가 크래시되지 않고 우아하게 성능 저하(Graceful Degradation)하도록 보장
+            log_agent_error(
+                logger,
+                "[Planner] 예상치 못한 런타임 오류 발생 (Last-Resort Handler)",
+                e,
+                extra_metadata={"action": "planner_llm_invoke"},
+            )
+            planner_failed = True
+            planner_error_message = "예상치 못한 오류로 인해 Planner 실행에 실패했습니다. 기본 응답을 시도합니다."
 
     raw_context = _truncate_context("".join(ctx_parts).strip())
     return {
@@ -701,49 +728,81 @@ async def responder_node(state: AgentState) -> Dict[str, Any]:
     messages = state.get("messages") or []
     user_id: str = _ensure_str(state.get("user_id", "default_user") or "default_user")
 
+    llm: Any = None
+    final_messages: Optional[List[BaseMessage]] = None
+    final_answer = ""
+
     try:
-        # 서비스 조회 및 LLM 초기화(_get_llm에서 API 키 누락 시 ValueError 발생 가능)를
-        # 폴백 핸들링에 포함해 설정 장애 시에도 안전한 폴백 응답을 반환합니다.
+        # 서비스 조회 및 LLM 초기화(_get_llm에서 API 키 누락 시 ValueError 발생 가능)는
+        # 응답 파싱/검증 오류와 구분하여 설정/초기화 오류로 별도 처리합니다.
         chat_svc = get_chat_service()
         user_context_msg = chat_svc._get_user_context_prompt_text(user_id)
         sys_msg = _build_responder_system_message(user_context_msg, context)
 
         llm = chat_svc._get_llm(streaming=True)
         final_messages = [sys_msg] + list(messages)
-
-        response = await llm.ainvoke(final_messages)
-        typed_response = cast(AIMessage, response)
-        final_answer: str = (
-            str(typed_response.content)
-            if hasattr(response, "content")
-            else str(response)
-        )
-    except (TimeoutError, ConnectionError) as e:
-        log_agent_error(logger, "[Responder Node] LLM 네트워크/타임아웃 에러 발생", e)
-        final_answer = (
-            "죄송합니다, 현재 트래픽이 많거나 서버와의 통신 중 지연이 발생했습니다. "
-            "잠시 후 다시 시도해 주시기 바랍니다."
-        )
     except (ValueError, TypeError) as e:
-        log_agent_error(logger, "[Responder Node] LLM 응답 파싱/검증 에러 발생", e)
+        log_agent_error(
+            logger,
+            "[Responder Node] LLM 설정/초기화 오류 발생",
+            e,
+            extra_metadata={"action": "responder_llm_setup"},
+        )
         final_answer = (
-            "죄송합니다, AI 모델의 응답을 처리하는 중 오류가 발생했습니다. "
-            "잠시 후 다시 시도해 주시기 바랍니다."
+            "죄송합니다, AI 서비스 설정 오류로 인해 답변을 생성할 수 없습니다. "
+            "관리자에게 문의하거나 잠시 후 다시 시도해 주시기 바랍니다."
         )
     except Exception as e:
         if is_system_error(e):
             raise
-        # [Last-Resort] 에이전트가 완전히 크래시되는 대신 폴백 메시지를 반환하여 Graceful Degradation 보장
         log_agent_error(
             logger,
-            "[Responder Node] 예상치 못한 런타임 오류 발생 (Last-Resort Handler)",
+            "[Responder Node] LLM 서비스 초기화 중 예상치 못한 오류 발생",
             e,
-            extra_metadata={"action": "responder_llm_invoke"},
+            extra_metadata={"action": "responder_llm_setup"},
         )
         final_answer = (
-            "죄송합니다, 예상치 못한 내부 오류가 발생했습니다. "
+            "죄송합니다, AI 서비스를 초기화하는 중 일시적인 오류가 발생했습니다. "
             "잠시 후 다시 시도해 주시기 바랍니다."
         )
+
+    if llm is not None and final_messages is not None:
+        try:
+            response = await llm.ainvoke(final_messages)
+            typed_response = cast(AIMessage, response)
+            final_answer = (
+                str(typed_response.content)
+                if hasattr(response, "content")
+                else str(response)
+            )
+        except (TimeoutError, ConnectionError) as e:
+            log_agent_error(
+                logger, "[Responder Node] LLM 네트워크/타임아웃 에러 발생", e
+            )
+            final_answer = (
+                "죄송합니다, 현재 트래픽이 많거나 서버와의 통신 중 지연이 발생했습니다. "
+                "잠시 후 다시 시도해 주시기 바랍니다."
+            )
+        except (ValueError, TypeError) as e:
+            log_agent_error(logger, "[Responder Node] LLM 응답 파싱/검증 에러 발생", e)
+            final_answer = (
+                "죄송합니다, AI 모델의 응답을 처리하는 중 오류가 발생했습니다. "
+                "잠시 후 다시 시도해 주시기 바랍니다."
+            )
+        except Exception as e:
+            if is_system_error(e):
+                raise
+            # [Last-Resort] 에이전트가 완전히 크래시되는 대신 폴백 메시지를 반환하여 Graceful Degradation 보장
+            log_agent_error(
+                logger,
+                "[Responder Node] 예상치 못한 런타임 오류 발생 (Last-Resort Handler)",
+                e,
+                extra_metadata={"action": "responder_llm_invoke"},
+            )
+            final_answer = (
+                "죄송합니다, 예상치 못한 내부 오류가 발생했습니다. "
+                "잠시 후 다시 시도해 주시기 바랍니다."
+            )
 
     return {
         "messages": [AIMessage(content=final_answer)],
