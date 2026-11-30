@@ -28,12 +28,14 @@ from backend.api.models import (
 from backend.config import AdminConfig, AlertConfig
 from backend.services.chat_history_service import (  # type: ignore[import]
     MAX_FEEDBACK_STATS_LIMIT,
+    MAX_HISTORY_LIMIT,
     ChatHistoryService,
     get_chat_history_service,
 )
 from backend.services.chat_service import ChatService  # type: ignore[import]
 from backend.services.chat_service import get_chat_service
-from backend.utils import get_chat_log_extra, mask_pii_id  # type: ignore[import]
+from backend.utils import get_chat_log_extra  # type: ignore[import]
+from backend.utils import mask_pii_id
 
 logger = logging.getLogger(__name__)
 
@@ -83,7 +85,12 @@ async def sync_chat(
 )
 async def get_chat_history(
     session_id: str,
-    limit: int = 20,
+    limit: int = Query(
+        default=20,
+        ge=1,
+        le=MAX_HISTORY_LIMIT,
+        description="조회할 최근 대화 메시지 수",
+    ),
     chat_history_service: ChatHistoryService = Depends(get_chat_history_service),
 ):
     """

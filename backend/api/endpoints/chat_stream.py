@@ -308,10 +308,34 @@ async def stream_chat_endpoint(
                     configurable={"thread_id": effective_session_id}
                 )
 
-                # 실제 LangGraph 스트리밍 어댑터 호출
+                # 실제 LangGraph 스트리밍 어댑터 호출 + 완료 시 히스토리 멱등/직렬화 저장
+                accumulated_tokens: list[str] = []
                 async for chunk in stream_agent_response(
                     agent_graph, initial_state, config
                 ):
+                    if isinstance(chunk, TokenChunk):
+                        accumulated_tokens.append(chunk.data)
+                    elif isinstance(chunk, ReplaceChunk):
+                        accumulated_tokens[:] = [chunk.data]
+                    elif isinstance(chunk, DoneChunk):
+                        if body.session_id and body.session_id.strip():
+                            try:
+                                await chat_service._save_chat_history(
+                                    session_id=body.session_id,
+                                    query=body.query,
+                                    full_content="".join(accumulated_tokens),
+                                    message_id=body.request_id,
+                                    turn_id=body.turn_id,
+                                )
+                            except Exception as save_exc:
+                                if is_system_error(save_exc):
+                                    raise
+                                log_agent_error(
+                                    logger,
+                                    f"{_LOG_TAG}[HISTORY] Failed to save chat history on stream completion",
+                                    save_exc,
+                                    include_traceback=True,
+                                )
                     yield chunk
 
             except Exception as exc:

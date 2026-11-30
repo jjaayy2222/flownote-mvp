@@ -12,10 +12,8 @@ import redis.exceptions
 from backend.agent.chat.state import (  # type: ignore[import, import-untyped]
     FeedbackEntry,
 )
-from backend.agent.error_utils import (  # type: ignore[import]
-    build_meta,
-    log_agent_error,
-)
+from backend.agent.error_utils import build_meta  # type: ignore[import]
+from backend.agent.error_utils import log_agent_error
 from backend.api.models import ChatMessage  # type: ignore[import]
 from backend.api.models.shared import RATING_DOWN  # type: ignore[import]
 from backend.api.models.shared import RATING_NONE, RATING_UP, FeedbackRating
@@ -28,6 +26,7 @@ logger = logging.getLogger(__name__)
 # Redis 키 프리픽스 상수
 # ─────────────────────────────────────────────────────────────
 _HISTORY_PREFIX = "chat:history:"
+_HISTORY_DEDUP_PREFIX = "chat:history:dedup:"
 _SESSION_META_PREFIX = "chat:session:meta:"
 _USER_SESSIONS_PREFIX = "chat:user:sessions:"
 _FEEDBACK_PREFIX = "chat:feedback:"
@@ -39,35 +38,49 @@ FEEDBACK_KEY_PREFIX: str = _FEEDBACK_PREFIX
 # preview 최대 길이 (하드코딩 방지)
 _PREVIEW_MAX_LEN = 80
 
+# 히스토리 조회 API 최대 허용 건수 (DRY: 엔드포인트와 서비스 계층 공유)
+MAX_HISTORY_LIMIT = 200
+
 # 피드백 통계 최대 반환 건수 (DRY: 엔드포인트와 서비스 계층 단일 진실 공급원)
 MAX_FEEDBACK_STATS_LIMIT = 500
 
-# 동일 (role, turn_id) 또는 message_id의 중복 저장을 Redis 단일 원자 연산으로 차단하는 Lua 스크립트
+# 동일 (role, turn_id) 또는 message_id의 중복 저장을 Redis Set 기반 O(1) 원자 연산으로 차단하는 Lua 스크립트
 _ATOMIC_ADD_MESSAGE_LUA = """
 local key = KEYS[1]
+local dedup_key = KEYS[2]
 local payload = ARGV[1]
 local ttl = tonumber(ARGV[2])
 local role = ARGV[3]
 local turn_id = ARGV[4]
 local message_id = ARGV[5]
 
-if turn_id ~= "" or message_id ~= "" then
-    local items = redis.call("LRANGE", key, 0, -1)
-    for _, raw in ipairs(items) do
-        local ok, msg = pcall(cjson.decode, raw)
-        if ok and type(msg) == "table" then
-            if message_id ~= "" and msg["message_id"] == message_id then
-                return 0
-            end
-            if turn_id ~= "" and msg["role"] == role and msg["turn_id"] == turn_id then
-                return 0
-            end
-        end
+local msg_token = ""
+if message_id ~= "" then
+    msg_token = "msg:" .. message_id
+    if redis.call("SISMEMBER", dedup_key, msg_token) == 1 then
+        return 0
+    end
+end
+
+local turn_token = ""
+if turn_id ~= "" then
+    turn_token = "turn:" .. role .. ":" .. turn_id
+    if redis.call("SISMEMBER", dedup_key, turn_token) == 1 then
+        return 0
     end
 end
 
 redis.call("RPUSH", key, payload)
 redis.call("EXPIRE", key, ttl)
+if msg_token ~= "" then
+    redis.call("SADD", dedup_key, msg_token)
+end
+if turn_token ~= "" then
+    redis.call("SADD", dedup_key, turn_token)
+end
+if msg_token ~= "" or turn_token ~= "" then
+    redis.call("EXPIRE", dedup_key, ttl)
+end
 return 1
 """
 
@@ -185,6 +198,9 @@ class ChatHistoryService:
     # ── 키 팩토리 ───────────────────────────────────────────────
     def _history_key(self, session_id: str) -> str:
         return f"{_HISTORY_PREFIX}{session_id}"
+
+    def _dedup_key(self, session_id: str) -> str:
+        return f"{_HISTORY_DEDUP_PREFIX}{session_id}"
 
     def _session_meta_key(self, session_id: str) -> str:
         return f"{_SESSION_META_PREFIX}{session_id}"
@@ -570,10 +586,12 @@ class ChatHistoryService:
 
             payload_json = json.dumps(message)
             if clean_turn_id or clean_message_id:
+                dedup_key = self._dedup_key(session_id)
                 added_raw = await self._redis.eval(
                     _ATOMIC_ADD_MESSAGE_LUA,
-                    1,
+                    2,
                     key,
+                    dedup_key,
                     payload_json,
                     str(self.ttl),
                     role,
@@ -586,15 +604,12 @@ class ChatHistoryService:
                 await self._redis.expire(key, self.ttl)
                 added = True
 
-            if not added:
-                return False
-
-            # 메타 preview + last_active_at + ZSET score를 단일 헬퍼로 갱신
-            # user_id=None → _build_session_meta가 메타에서 복원하여 ZSET도 업데이트
+            # 이전 시도의 _touch_session 실패로 메타데이터가 stale 상태일 수 있으므로
+            # 중복 쓰기로 건너뛴 경우에도 메타 preview / timestamp / ZSET을 갱신합니다.
             await self._touch_session(
                 session_id, user_id=None, new_preview=content, now=now
             )
-            return True
+            return added
 
         except (
             redis.exceptions.RedisError,
@@ -611,25 +626,81 @@ class ChatHistoryService:
                 e,
             )
 
+    async def get_turn_commit_state(
+        self,
+        session_id: str,
+        turn_id: Optional[str] = None,
+        message_id: Optional[str] = None,
+    ) -> Tuple[bool, bool]:
+        """Redis Set 기반 O(1) 조회로 해당 턴의 user/assistant 저장 여부를 반환합니다."""
+        if not session_id or not session_id.strip():
+            raise ValueError("session_id is required to inspect turn commit state.")
+
+        clean_turn_id = turn_id.strip() if (turn_id and turn_id.strip()) else ""
+        clean_message_id = (
+            message_id.strip() if (message_id and message_id.strip()) else ""
+        )
+        if not clean_turn_id and not clean_message_id:
+            return False, False
+
+        try:
+            await self._ensure_connected("get_turn_commit_state")
+            dedup_key = self._dedup_key(session_id)
+
+            user_saved = False
+            assistant_saved = False
+            if clean_turn_id:
+                user_saved = bool(
+                    await self._redis.sismember(dedup_key, f"turn:user:{clean_turn_id}")
+                )
+                assistant_saved = bool(
+                    await self._redis.sismember(
+                        dedup_key, f"turn:assistant:{clean_turn_id}"
+                    )
+                )
+            if not assistant_saved and clean_message_id:
+                assistant_saved = bool(
+                    await self._redis.sismember(dedup_key, f"msg:{clean_message_id}")
+                )
+            return user_saved, assistant_saved
+        except (
+            redis.exceptions.RedisError,
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            RuntimeError,
+        ) as e:
+            _log_and_reraise_generic(
+                "Failed to inspect turn commit state",
+                {"session_id_hash": mask_pii_id(session_id)},
+                e,
+            )
+
     async def get_history(
         self, session_id: str, limit: Optional[int] = 20
     ) -> List[ChatMessage]:
         """최근 또는 전체 대화 내역 조회.
 
-        `limit`이 0 이하이거나 `None`이면 전체 대화 내역을 반환합니다.
+        `limit`은 양의 정수이거나, 내부 전체 조회를 위한 `None`이어야 합니다.
+        0 이하의 값이 전달되면 ValueError를 발생시켜 비정상/음수 limit으로 인한
+        의도치 않은 전체 히스토리 노출을 차단합니다.
 
         Raises:
-            ValueError: session_id 누락.
+            ValueError: session_id 누락 또는 limit <= 0.
             RedisUnavailableError: Redis 연결 불가.
         """
         if not session_id or not session_id.strip():
             raise ValueError("session_id is required to get chat history.")
+        if limit is not None and limit <= 0:
+            raise ValueError("limit must be a positive integer or None.")
 
         try:
             await self._ensure_connected("get_history")
 
             key = self._history_key(session_id)
-            start_index = 0 if (limit is None or limit <= 0) else -limit
+            start_index = 0 if limit is None else -limit
             data = await self._redis.lrange(key, start_index, -1)
             messages: List[ChatMessage] = []
             parse_errors: int = 0
@@ -692,6 +763,7 @@ class ChatHistoryService:
                     effective_user_id = meta.get("user_id")
 
             await self._redis.delete(self._history_key(session_id))
+            await self._redis.delete(self._dedup_key(session_id))
             await self._redis.delete(self._session_meta_key(session_id))
 
             if effective_user_id:
