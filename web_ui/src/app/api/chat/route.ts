@@ -61,6 +61,7 @@ function handleSseEvent(
   dataPayload: string,
   controller: ReadableStreamDefaultController<UIMessageChunk>,
   ensureTextStarted: () => void,
+  isTextStarted: () => boolean,
   textPartId: string,
 ): boolean {
   if (dataPayload === '[DONE]') {
@@ -73,7 +74,7 @@ function handleSseEvent(
       data?: unknown;
       message?: string;
     };
-    
+
     const eventType = parsed.type ?? currentEventType ?? 'message';
 
     if (eventType === 'sources') {
@@ -88,6 +89,21 @@ function handleSseEvent(
         id: textPartId,
         delta: String(parsed.data ?? ''),
       });
+    } else if (eventType === 'replace') {
+      const replacementText = String(parsed.data ?? '');
+      if (!isTextStarted()) {
+        ensureTextStarted();
+        controller.enqueue({
+          type: 'text-delta',
+          id: textPartId,
+          delta: replacementText,
+        });
+      } else {
+        controller.enqueue({
+          type: 'error',
+          errorText: replacementText || '서버 오류가 발생했습니다.',
+        } as UIMessageChunk);
+      }
     } else if (eventType === 'error') {
       controller.enqueue({
         type: 'error',
@@ -153,6 +169,7 @@ function createUIChunkStream(backendRes: Response): ReadableStream<UIMessageChun
               dataPayload,
               controller,
               ensureTextStarted,
+              () => textStarted,
               textPartId
             );
             currentEventDataLines = [];
@@ -187,13 +204,13 @@ function createUIChunkStream(backendRes: Response): ReadableStream<UIMessageChun
 
         while (true) {
           const { done: streamDone, value } = await reader.read();
-          
+
           if (streamDone) {
-            // [Fixed] Flush any remaining partial multi-line 이벤트 처리 
+            // [Fixed] Flush any remaining partial multi-line 이벤트 처리
             // 스트림이 끊겼을 때 기존 buffer와 마지막 데이터(lastChunk)를 결합하여 데이터 유실을 방지합니다.
             const lastChunk = decoder.decode(new Uint8Array(0), { stream: false });
             const finalData = buffer + lastChunk;
-            
+
             if (finalData) {
               const trailingLines = finalData.split('\n');
               for (const tl of trailingLines) {
@@ -221,8 +238,8 @@ function createUIChunkStream(backendRes: Response): ReadableStream<UIMessageChun
           if (isDebugChatEnabled()) {
             console.log('[Chat Proxy] Stream reading aborted.');
           }
-          // [Engineering Decision] 
-          // 사용자 중단(Abort) 시에는 실시간 수신된 부분 데이터까지를 유효한 결과로 간주하고 
+          // [Engineering Decision]
+          // 사용자 중단(Abort) 시에는 실시간 수신된 부분 데이터까지를 유효한 결과로 간주하고
           // 불필요한 에러 팝업 없이 조용히 스트림을 닫는 것이 최상의 UX입니다.
           done();
           return;
@@ -324,4 +341,3 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
   }
 }
-

@@ -39,7 +39,13 @@ from backend.core.config.streaming import (
     STREAMING_DEFAULT_STREAM_VERSION,
     StreamVersion,
 )
-from backend.schemas.streaming import DoneChunk, ErrorChunk, StreamChunk, TokenChunk
+from backend.schemas.streaming import (
+    DoneChunk,
+    ErrorChunk,
+    ReplaceChunk,
+    StreamChunk,
+    TokenChunk,
+)
 
 if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
@@ -202,9 +208,10 @@ def extract_responder_fallback_from_event(
     `responder` 노드의 `on_chain_end` 이벤트에서 폴백 응답을 추출한다.
 
     Returns:
-        `(fallback_answer, is_explicit_fallback)` 튜플.
-        - `responder_failed=True`인 경우 이미 일부 토큰이 스트리밍되었더라도 폴백 응답과 `True`를 반환합니다.
-        - 스트리밍된 토큰이 전혀 없는 상태에서 `final_answer`가 존재하면 해당 텍스트를 반환합니다.
+        `(fallback_answer, should_replace)` 튜플.
+        - `responder_failed=True`이고 이미 일부 토큰이 스트리밍된 경우 `(final_answer, True)`를 반환하여
+          선행 부분 청크를 대체해야 함을 알립니다.
+        - 선행 토큰이 없는 상태에서 `final_answer`가 존재하면 `(final_answer, False)`를 반환합니다.
     """
     if not isinstance(event, Mapping):
         return None, False
@@ -228,7 +235,7 @@ def extract_responder_fallback_from_event(
 
     responder_failed = output.get(_RESPONDER_FAILED_KEY) is True
     if responder_failed or not has_streamed_tokens:
-        return final_answer, responder_failed
+        return final_answer, responder_failed and has_streamed_tokens
 
     return None, False
 
@@ -264,7 +271,7 @@ async def stream_agent_response(
         stream_version: astream_events API 버전. 기본값은 공통 상수에서 로드.
 
     Yields:
-        StreamChunk: TokenChunk (토큰) | DoneChunk (완료) | ErrorChunk (오류)
+        StreamChunk: TokenChunk (토큰) | ReplaceChunk (대체 응답) | DoneChunk (완료) | ErrorChunk (오류)
     """
     has_streamed_tokens = False
     try:
@@ -279,13 +286,16 @@ async def stream_agent_response(
                 yield TokenChunk(data=token)
                 continue
 
-            fallback_answer, _ = extract_responder_fallback_from_event(
+            fallback_answer, should_replace = extract_responder_fallback_from_event(
                 event,
                 has_streamed_tokens=has_streamed_tokens,
             )
             if fallback_answer is not None:
                 has_streamed_tokens = True
-                yield TokenChunk(data=fallback_answer)
+                if should_replace:
+                    yield ReplaceChunk(data=fallback_answer)
+                else:
+                    yield TokenChunk(data=fallback_answer)
             else:
                 # 비스트림 이벤트: 내부 관측성 로그로만 기록 (클라이언트에 미노출)
                 logger.debug(

@@ -82,6 +82,26 @@ describe('useStreamingChat', () => {
     expect(onFinish).toHaveBeenCalledExactlyOnceWith('hello world', [source], false);
   });
 
+  it('replaces previously streamed tokens when a replace chunk arrives', async () => {
+    const onFinish = vi.fn();
+    mockFetchChatStream.mockReturnValueOnce(
+      streamOf(
+        { type: 'token', data: 'partial chunk' },
+        { type: 'replace', data: 'authoritative fallback answer' },
+        { type: 'done' },
+      ),
+    );
+
+    const { result } = renderHook(() => useStreamingChat({ onFinish }));
+
+    act(() => result.current.startStream(request));
+
+    await waitFor(() => expect(result.current.isStreaming).toBe(false));
+    expect(result.current.tokens).toBe('authoritative fallback answer');
+    expect(result.current.error).toBeNull();
+    expect(onFinish).toHaveBeenCalledExactlyOnceWith('authoritative fallback answer', [], false);
+  });
+
   it('aborts the active stream and reports the accumulated response as partial', async () => {
     const onFinish = vi.fn();
     let streamSignal: AbortSignal | undefined;

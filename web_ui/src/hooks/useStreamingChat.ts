@@ -178,6 +178,10 @@ export function useStreamingChat(options: UseStreamingChatOptions = {}): UseStre
                 accumulatedTokens += chunk.data;
                 setTokens(accumulatedTokens);
                 break;
+              case 'replace':
+                accumulatedTokens = chunk.data;
+                setTokens(accumulatedTokens);
+                break;
               case 'sources':
                 finalSources = chunk.data;
                 setSources(finalSources);
