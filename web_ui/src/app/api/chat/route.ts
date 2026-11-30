@@ -100,8 +100,9 @@ function handleSseEvent(
         });
       } else {
         controller.enqueue({
-          type: 'error',
-          errorText: replacementText || '서버 오류가 발생했습니다.',
+          type: 'data-replace',
+          data: replacementText,
+          transient: true,
         } as UIMessageChunk);
       }
     } else if (eventType === 'error') {

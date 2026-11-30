@@ -225,6 +225,8 @@ export function ChatWindow({
     }
   }, [autoScrollEnabled, showScrollButton, hasUnreadMessages, getOrInitViewport]);
 
+  const setMessagesRef = useRef<((messages: UIMessage[] | ((prev: UIMessage[]) => UIMessage[])) => void) | null>(null);
+
   const chatOptions = useMemo(() => ({
     messages: [WELCOME_MESSAGE],
     transport: defaultChatTransport,
@@ -233,6 +235,23 @@ export function ChatWindow({
       session_id: sessionId,
       alpha: alpha,
       k: CHAT_CONFIG.DEFAULT_K,
+    },
+    onData: (dataPart: { type: string; data?: unknown }) => {
+      if (dataPart.type === 'data-replace' && typeof dataPart.data === 'string') {
+        const replacementText = dataPart.data;
+        setMessagesRef.current?.((prev) => {
+          const lastIdx = prev.length - 1;
+          if (lastIdx < 0 || prev[lastIdx].role !== 'assistant') {
+            return prev;
+          }
+          const updated = [...prev];
+          updated[lastIdx] = {
+            ...updated[lastIdx],
+            parts: [{ type: 'text', text: replacementText }],
+          };
+          return updated;
+        });
+      }
     },
     onError: (err: Error) => {
       toast.error('메시지 전송 중 에러가 발생했습니다.', {
@@ -246,6 +265,7 @@ export function ChatWindow({
   }), [userId, sessionId, alpha, scrollToBottom]);
 
   const { messages, sendMessage, status, setMessages, error } = useChat(chatOptions);
+  setMessagesRef.current = setMessages;
 
   // =========================================================================
   // [스트리밍 훅] 플래그 활성화 시 useStreamingChat 사용

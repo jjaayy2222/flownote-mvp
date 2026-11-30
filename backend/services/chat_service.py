@@ -22,33 +22,33 @@ from typing import (
 if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph  # type: ignore[import, import-untyped]
 
-from langchain_core.callbacks.manager import (
-    CallbackManagerForRetrieverRun,  # type: ignore[import, import-untyped, reportMissingImports]
+from langchain_core.callbacks.manager import (  # type: ignore[import, import-untyped, reportMissingImports]
+    CallbackManagerForRetrieverRun,
 )
-from langchain_core.documents import (
-    Document,  # type: ignore[import, import-untyped, reportMissingImports]
+from langchain_core.documents import (  # type: ignore[import, import-untyped, reportMissingImports]
+    Document,
 )
-from langchain_core.output_parsers import (
-    StrOutputParser,  # type: ignore[import, import-untyped, reportMissingImports]
+from langchain_core.output_parsers import (  # type: ignore[import, import-untyped, reportMissingImports]
+    StrOutputParser,
 )
 from langchain_core.prompts import (  # type: ignore[import, import-untyped, reportMissingImports]
     ChatPromptTemplate,
     HumanMessagePromptTemplate,
     SystemMessagePromptTemplate,
 )
-from langchain_core.retrievers import (
-    BaseRetriever,  # type: ignore[import, import-untyped, reportMissingImports]
+from langchain_core.retrievers import (  # type: ignore[import, import-untyped, reportMissingImports]
+    BaseRetriever,
 )
 
-from backend.agent.chat.state import (
-    FeedbackEntry,  # type: ignore[import, import-untyped]
+from backend.agent.chat.state import (  # type: ignore[import, import-untyped]
+    FeedbackEntry,
 )
 from backend.agent.error_utils import is_system_error, log_agent_error
 from backend.agent.streaming import (  # type: ignore[import, import-untyped, reportMissingImports]
     extract_responder_fallback_from_event,
 )
-from backend.api.models import (
-    ChatMessage,  # type: ignore[import, import-untyped, reportMissingImports]
+from backend.api.models import (  # type: ignore[import, import-untyped, reportMissingImports]
+    ChatMessage,
 )
 from backend.services.chat_history_service import (  # type: ignore[import, import-untyped, reportMissingImports]
     ChatHistoryService,
@@ -58,11 +58,11 @@ from backend.services.hybrid_search_service import (  # type: ignore[import, imp
     HybridSearchService,
     get_hybrid_search_service,
 )
-from backend.services.onboarding_service import (
-    OnboardingService,  # type: ignore[import, import-untyped, reportMissingImports]
+from backend.services.onboarding_service import (  # type: ignore[import, import-untyped, reportMissingImports]
+    OnboardingService,
 )
-from backend.utils import (
-    mask_pii_id,  # type: ignore[import, import-untyped, reportMissingImports]
+from backend.utils import (  # type: ignore[import, import-untyped, reportMissingImports]
+    mask_pii_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -207,8 +207,8 @@ class ChatService:
 
         import os
 
-        from langchain_openai import (
-            ChatOpenAI,  # type: ignore[import, import-untyped, reportMissingImports]
+        from langchain_openai import (  # type: ignore[import, import-untyped, reportMissingImports]
+            ChatOpenAI,
         )
 
         # 기본 OPENAI_API_KEY가 없는 환경이므로 .env의 커스텀 환경변수를 명시적으로 주입
@@ -476,8 +476,8 @@ Standalone Question:"""
             "feedback_history": feedback_history,
         }
 
-        from backend.agent.chat.graph import (
-            create_chat_workflow,  # type: ignore[import, import-untyped, reportMissingImports]
+        from backend.agent.chat.graph import (  # type: ignore[import, import-untyped, reportMissingImports]
+            create_chat_workflow,
         )
 
         agent_graph = create_chat_workflow(checkpointer=None)
@@ -519,30 +519,15 @@ Standalone Question:"""
         effective_turn_id: str,
         effective_message_id: str,
     ) -> Tuple[bool, bool]:
-        """세션 전체 히스토리에서 해당 턴의 user/assistant 메시지 저장 여부를 각각 조회합니다."""
+        """세션 멱등성 인덱스에서 해당 턴의 user/assistant 메시지 저장 여부를 O(1) 조회합니다."""
         if not session_id:
             return False, False
         try:
-            recent_messages = await self.chat_history_service.get_history(
-                session_id, limit=0
+            return await self.chat_history_service.get_turn_commit_state(
+                session_id,
+                turn_id=effective_turn_id,
+                message_id=effective_message_id,
             )
-            user_saved = any(
-                getattr(m, "role", None) == "user"
-                and getattr(m, "turn_id", None) == effective_turn_id
-                for m in recent_messages
-            )
-            assistant_saved = any(
-                (
-                    getattr(m, "role", None) == "assistant"
-                    and getattr(m, "turn_id", None) == effective_turn_id
-                )
-                or (
-                    effective_message_id
-                    and getattr(m, "message_id", None) == effective_message_id
-                )
-                for m in recent_messages
-            )
-            return user_saved, assistant_saved
         except Exception as e:
             if is_system_error(e):
                 raise
@@ -576,7 +561,13 @@ Standalone Question:"""
         clean_message_id = (
             message_id.strip() if (message_id and message_id.strip()) else ""
         )
-        effective_turn_id = clean_turn_id or str(uuid.uuid4())
+        # turn_id가 없고 message_id만 제공된 재시도에서는 워커 간에도 동일한 turn_id를
+        # 파생시켜 user 메시지가 중복 저장되지 않도록 보호합니다.
+        effective_turn_id = clean_turn_id or (
+            str(uuid.uuid5(uuid.NAMESPACE_OID, f"{session_id}:{clean_message_id}"))
+            if clean_message_id
+            else str(uuid.uuid4())
+        )
         # assistant 메시지 ID — 피드백 대상 정확 매칭용
         effective_message_id = clean_message_id or str(uuid.uuid4())
 
