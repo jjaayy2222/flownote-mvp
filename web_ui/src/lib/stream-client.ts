@@ -4,10 +4,16 @@ import { API_BASE } from './api';
 import type { SourceItem } from '@/types/chat';
 
 export type StreamChunkToken = { type: 'token'; data: string };
+export type StreamChunkReplace = { type: 'replace'; data: string };
 export type StreamChunkSources = { type: 'sources'; data: SourceItem[] };
 export type StreamChunkError = { type: 'error'; error_code: string; message: string };
 export type StreamChunkDone = { type: 'done' };
-export type StreamChunk = StreamChunkToken | StreamChunkSources | StreamChunkError | StreamChunkDone;
+export type StreamChunk =
+  | StreamChunkToken
+  | StreamChunkReplace
+  | StreamChunkSources
+  | StreamChunkError
+  | StreamChunkDone;
 
 export interface StreamChatRequest {
   query: string;
@@ -65,7 +71,7 @@ export async function* fetchChatStream(
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
 
-  // [Bugfix] 상태 변수들을 while 루프 외부로 이동하여 
+  // [Bugfix] 상태 변수들을 while 루프 외부로 이동하여
   // 네트워크 청크(frame) 분할 시에도 데이터가 유실되지 않고 온전히 누적되도록 수정
   let currentData: string[] = [];
   let currentEvent: string | null = null;
@@ -88,7 +94,7 @@ export async function* fetchChatStream(
       if (done) break;
 
       buffer += decoder.decode(value, { stream: true });
-      
+
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() || '';
 

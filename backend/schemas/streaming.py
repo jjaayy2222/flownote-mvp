@@ -14,6 +14,7 @@ class StreamChunkType(str, Enum):
     """
 
     TOKEN = "token"
+    REPLACE = "replace"
     DONE = "done"
     ERROR = "error"
 
@@ -25,6 +26,16 @@ class TokenChunk(BaseModel):
 
     type: Literal[StreamChunkType.TOKEN] = StreamChunkType.TOKEN
     data: str = Field(..., description="The text content of the token.")
+
+
+class ReplaceChunk(BaseModel):
+    """
+    Replaces any previously streamed partial tokens with an authoritative answer
+    (for example, when responder fails mid-stream and produces a fallback).
+    """
+
+    type: Literal[StreamChunkType.REPLACE] = StreamChunkType.REPLACE
+    data: str = Field(..., description="The authoritative replacement response text.")
 
 
 class DoneChunk(BaseModel):
@@ -65,6 +76,6 @@ class ErrorChunk(BaseModel):
 
 # Discriminated Union for OpenAPI generation (SSOT for frontend sync)
 StreamChunk = Annotated[
-    Union[TokenChunk, DoneChunk, ErrorChunk],
+    Union[TokenChunk, ReplaceChunk, DoneChunk, ErrorChunk],
     Field(discriminator="type", description="Streaming chunk variants."),
 ]

@@ -6,6 +6,7 @@ import logging
 import re
 import time
 import uuid
+import weakref
 from functools import lru_cache
 from typing import (
     TYPE_CHECKING,
@@ -152,6 +153,9 @@ class ChatService:
         self.chat_history_service = chat_history_service
         self._custom_llm = llm
         self._custom_streaming_llm = streaming_llm
+        self._turn_locks: weakref.WeakValueDictionary[Tuple[str, str], asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
 
         import os
 
@@ -500,18 +504,27 @@ Standalone Question:"""
                 return self._format_sse_event("sources", data=sources_payload)
         return None
 
+    def _get_turn_lock(self, session_id: str, lock_id: str) -> asyncio.Lock:
+        """동일 세션/턴의 동시 이력 저장·복구를 직렬화하는 per-turn 락을 반환합니다."""
+        key = (session_id, lock_id)
+        lock = self._turn_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._turn_locks[key] = lock
+        return lock
+
     async def _inspect_turn_commit_state(
         self,
         session_id: str,
         effective_turn_id: str,
         effective_message_id: str,
     ) -> Tuple[bool, bool]:
-        """세션 히스토리에서 해당 턴의 user/assistant 메시지 저장 여부를 각각 조회합니다."""
+        """세션 전체 히스토리에서 해당 턴의 user/assistant 메시지 저장 여부를 각각 조회합니다."""
         if not session_id:
             return False, False
         try:
             recent_messages = await self.chat_history_service.get_history(
-                session_id, limit=50
+                session_id, limit=0
             )
             user_saved = any(
                 getattr(m, "role", None) == "user"
@@ -549,57 +562,73 @@ Standalone Question:"""
         message_id: Optional[str] = None,
         turn_id: Optional[str] = None,
     ) -> bool:
-        """질의와 응답을 PII 마스킹 후 히스토리에 저장합니다.
+        """질의와 응답을 PII 마스킹 후 히스토리에 직렬화·멱등 저장합니다.
 
         - turn_id: user+assistant 메시지를 하나의 대화 턴으로 연결하는 식별자.
           동시 요청이 같은 세션에서 발생해도 Q/A 쌍이 뒤섞이지 않도록 보호합니다.
         - message_id: assistant 메시지 식별자. 피드백 대상 조회 시 정확 매칭에 사용됩니다.
-        - 멱등성 및 불완전 턴 복구: 동일 턴이 user+assistant 모두 저장되어 있으면 건너뛰고,
-          user 메시지만 남아 있는 고아 턴(orphaned turn) 재시도 시에는 누락된 assistant 메시지만 복구 저장합니다.
+        - 동시성 및 불완전 턴 복구: 동일 턴/메시지 식별자에 대한 동시 저장·재시도를
+          per-turn 락으로 직렬화하고, Redis 원자적 멱등 쓰기로 중복 답변 삽입을 차단합니다.
         """
         # 공통 turn_id를 생성하여 user/assistant 메시지를 하나의 턴으로 연결
         # 제공된 값이 없으면 새 UUID를 생성합니다 (하드코딩 없음)
-        effective_turn_id = (turn_id and turn_id.strip()) or str(uuid.uuid4())
-        # assistant 메시지 ID — 피드백 대상 정확 매칭용
-        effective_message_id = (message_id and message_id.strip()) or str(uuid.uuid4())
-
-        user_saved, assistant_saved = await self._inspect_turn_commit_state(
-            session_id,
-            effective_turn_id,
-            effective_message_id,
+        clean_turn_id = turn_id.strip() if (turn_id and turn_id.strip()) else ""
+        clean_message_id = (
+            message_id.strip() if (message_id and message_id.strip()) else ""
         )
-        if assistant_saved:
-            logger.info(
-                "[IDEMPOTENCY] Chat turn already committed for session %s (turn_id=%s), skipping duplicate save.",
-                mask_pii_id(session_id),
-                mask_pii_id(effective_turn_id),
-            )
-            return False
+        effective_turn_id = clean_turn_id or str(uuid.uuid4())
+        # assistant 메시지 ID — 피드백 대상 정확 매칭용
+        effective_message_id = clean_message_id or str(uuid.uuid4())
 
-        if user_saved:
-            logger.warning(
-                "[IDEMPOTENCY] Incomplete turn detected for session %s (turn_id=%s); repairing missing assistant response.",
-                mask_pii_id(session_id),
-                mask_pii_id(effective_turn_id),
-            )
-        else:
-            masked_query = self._mask_pii(query)
-            await self.chat_history_service.add_message(
+        turn_lock = self._get_turn_lock(
+            session_id,
+            clean_turn_id or clean_message_id or effective_turn_id,
+        )
+        async with turn_lock:
+            user_saved, assistant_saved = await self._inspect_turn_commit_state(
                 session_id,
-                "user",
-                masked_query,
+                effective_turn_id,
+                effective_message_id,
+            )
+            if assistant_saved:
+                logger.info(
+                    "[IDEMPOTENCY] Chat turn already committed for session %s (turn_id=%s), skipping duplicate save.",
+                    mask_pii_id(session_id),
+                    mask_pii_id(effective_turn_id),
+                )
+                return False
+
+            if user_saved:
+                logger.warning(
+                    "[IDEMPOTENCY] Incomplete turn detected for session %s (turn_id=%s); repairing missing assistant response.",
+                    mask_pii_id(session_id),
+                    mask_pii_id(effective_turn_id),
+                )
+            else:
+                masked_query = self._mask_pii(query)
+                await self.chat_history_service.add_message(
+                    session_id,
+                    "user",
+                    masked_query,
+                    turn_id=effective_turn_id,
+                )
+
+            masked_content = self._mask_pii(full_content)
+            assistant_added = await self.chat_history_service.add_message(
+                session_id,
+                "assistant",
+                masked_content,
+                message_id=effective_message_id,
                 turn_id=effective_turn_id,
             )
-
-        masked_content = self._mask_pii(full_content)
-        await self.chat_history_service.add_message(
-            session_id,
-            "assistant",
-            masked_content,
-            message_id=effective_message_id,
-            turn_id=effective_turn_id,
-        )
-        return True
+            if assistant_added is False:
+                logger.info(
+                    "[IDEMPOTENCY] Concurrent assistant write skipped by storage guard for session %s (turn_id=%s).",
+                    mask_pii_id(session_id),
+                    mask_pii_id(effective_turn_id),
+                )
+                return False
+            return True
 
     async def stream_chat(
         self,
@@ -740,7 +769,7 @@ Standalone Question:"""
             return self._extract_sources_event(event), ttft_recorded
 
         if name == "responder" and kind == "on_chain_end":
-            fallback_answer, _ = extract_responder_fallback_from_event(
+            fallback_answer, should_replace = extract_responder_fallback_from_event(
                 event,
                 has_streamed_tokens=bool(full_content_list),
             )
@@ -752,10 +781,11 @@ Standalone Question:"""
                     user_id=user_id,
                 )
                 # 일부 스트리밍 청크가 먼저 발행된 후 responder가 폴백으로 전환된 경우,
-                # 잘린 부분 청크 대신 완전한 폴백 응답이 히스토리에 저장되도록 교체합니다.
+                # append-only token 대신 replace 이벤트를 발행하고 히스토리도 폴백 응답으로 교체합니다.
                 full_content_list[:] = [fallback_answer]
+                event_type = "replace" if should_replace else "token"
                 return (
-                    self._format_sse_event("token", data=fallback_answer),
+                    self._format_sse_event(event_type, data=fallback_answer),
                     ttft_recorded,
                 )
             return None, ttft_recorded

@@ -42,6 +42,35 @@ _PREVIEW_MAX_LEN = 80
 # 피드백 통계 최대 반환 건수 (DRY: 엔드포인트와 서비스 계층 단일 진실 공급원)
 MAX_FEEDBACK_STATS_LIMIT = 500
 
+# 동일 (role, turn_id) 또는 message_id의 중복 저장을 Redis 단일 원자 연산으로 차단하는 Lua 스크립트
+_ATOMIC_ADD_MESSAGE_LUA = """
+local key = KEYS[1]
+local payload = ARGV[1]
+local ttl = tonumber(ARGV[2])
+local role = ARGV[3]
+local turn_id = ARGV[4]
+local message_id = ARGV[5]
+
+if turn_id ~= "" or message_id ~= "" then
+    local items = redis.call("LRANGE", key, 0, -1)
+    for _, raw in ipairs(items) do
+        local ok, msg = pcall(cjson.decode, raw)
+        if ok and type(msg) == "table" then
+            if message_id ~= "" and msg["message_id"] == message_id then
+                return 0
+            end
+            if turn_id ~= "" and msg["role"] == role and msg["turn_id"] == turn_id then
+                return 0
+            end
+        end
+    end
+end
+
+redis.call("RPUSH", key, payload)
+redis.call("EXPIRE", key, ttl)
+return 1
+"""
+
 
 # ─────────────────────────────────────────────────────────────
 # 커스텀 예외
@@ -502,12 +531,14 @@ class ChatHistoryService:
         *,
         message_id: Optional[str] = None,
         turn_id: Optional[str] = None,
-    ) -> None:
-        """메시지를 Redis 리스트에 추가하고 세션 메타와 ZSET score를 갱신한다.
+    ) -> bool:
+        """메시지를 Redis 리스트에 원자적·멱등적으로 추가하고 세션 메타와 ZSET score를 갱신한다.
 
-        message_id와 turn_id가 제공되면 메시지 dict에 함께 저장하여,
-        평가 파이프라인(eval_service) 및 골든 데이터셋 생성기가
-        피드백 대상 메시지와 대화 턴(Turn)을 정확히 매칭할 수 있도록 지원합니다.
+        message_id와 turn_id가 제공되면 메시지 dict에 함께 저장하며,
+        동일 `(role, turn_id)` 또는 `message_id`가 이미 존재할 경우 중복 저장하지 않고 `False`를 반환합니다.
+
+        Returns:
+            실제로 새 메시지가 추가되었으면 `True`, 중복으로 건너뛰었으면 `False`.
 
         Raises:
             ValueError: session_id 누락.
@@ -528,20 +559,42 @@ class ChatHistoryService:
             }
             # message_id가 유효한 비공백 문자열인 경우에만 포함 (eval_service의 정확한 매칭에 사용됨)
             # 빈 문자열("")이나 공백만 있는 값도 저장하지 않아 eval 파이프라인의 오매칭을 방지합니다.
-            if message_id and message_id.strip():
-                message["message_id"] = message_id.strip()
+            clean_message_id = (
+                message_id.strip() if (message_id and message_id.strip()) else ""
+            )
+            clean_turn_id = turn_id.strip() if (turn_id and turn_id.strip()) else ""
+            if clean_message_id:
+                message["message_id"] = clean_message_id
+            if clean_turn_id:
+                message["turn_id"] = clean_turn_id
 
-            if turn_id and turn_id.strip():
-                message["turn_id"] = turn_id.strip()
+            payload_json = json.dumps(message)
+            if clean_turn_id or clean_message_id:
+                added_raw = await self._redis.eval(
+                    _ATOMIC_ADD_MESSAGE_LUA,
+                    1,
+                    key,
+                    payload_json,
+                    str(self.ttl),
+                    role,
+                    clean_turn_id,
+                    clean_message_id,
+                )
+                added = bool(int(added_raw))
+            else:
+                await self._redis.rpush(key, payload_json)
+                await self._redis.expire(key, self.ttl)
+                added = True
 
-            await self._redis.rpush(key, json.dumps(message))
-            await self._redis.expire(key, self.ttl)
+            if not added:
+                return False
 
             # 메타 preview + last_active_at + ZSET score를 단일 헬퍼로 갱신
             # user_id=None → _build_session_meta가 메타에서 복원하여 ZSET도 업데이트
             await self._touch_session(
                 session_id, user_id=None, new_preview=content, now=now
             )
+            return True
 
         except (
             redis.exceptions.RedisError,
@@ -558,8 +611,12 @@ class ChatHistoryService:
                 e,
             )
 
-    async def get_history(self, session_id: str, limit: int = 20) -> List[ChatMessage]:
-        """최근 대화 내역 조회.
+    async def get_history(
+        self, session_id: str, limit: Optional[int] = 20
+    ) -> List[ChatMessage]:
+        """최근 또는 전체 대화 내역 조회.
+
+        `limit`이 0 이하이거나 `None`이면 전체 대화 내역을 반환합니다.
 
         Raises:
             ValueError: session_id 누락.
@@ -572,7 +629,8 @@ class ChatHistoryService:
             await self._ensure_connected("get_history")
 
             key = self._history_key(session_id)
-            data = await self._redis.lrange(key, -limit, -1)
+            start_index = 0 if (limit is None or limit <= 0) else -limit
+            data = await self._redis.lrange(key, start_index, -1)
             messages: List[ChatMessage] = []
             parse_errors: int = 0
             for item in data:

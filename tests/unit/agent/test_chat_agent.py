@@ -1,4 +1,6 @@
+import asyncio
 import copy
+import json
 import re
 import unittest
 from itertools import islice
@@ -265,7 +267,8 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
 
         # 비-dict 요소가 _normalize_source_docs에 의해 제거되었는지 확인
         self.assertEqual(len(result.get("source_documents", [])), 1)
-        self.assertFalse(result.get("planner_failed", False))
+        self.assertIn("planner_failed", result)
+        self.assertIs(result["planner_failed"], False)
         mock_tool.ainvoke.assert_called_once_with({"query": query_keyword})
 
     async def _run_and_verify_search_node_failure(
@@ -297,7 +300,8 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         result = await node_fn(state)
 
         self.assertEqual(state, state_snapshot)
-        self.assertTrue(result.get("planner_failed"))
+        self.assertIn("planner_failed", result)
+        self.assertIs(result["planner_failed"], True)
         # pyrefly: ignore[unnecessary-type-conversion]
         error_message = str(result.get("planner_error_message", ""))
         self.assertIn(_PLANNER_FAIL_SUBSTRING, error_message)
@@ -329,7 +333,8 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         result = await responder_node(state)
 
         self.assertEqual(state, state_snapshot)
-        self.assertTrue(result.get("responder_failed"))
+        self.assertIn("responder_failed", result)
+        self.assertIs(result["responder_failed"], True)
         self._assert_responder_wiring(result, expected_error_substring)
         final_answer = str(result.get("final_answer", ""))
         if forbidden_error_substring:
@@ -357,6 +362,14 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             chat_history_service=mock_history_service,
         )
         return chat_svc, mock_history_service
+
+    def _parse_sse_payload(self, sse_event: str) -> Dict[str, Any]:
+        """SSE 문자열(`data: {...}\\n\\n`)에서 JSON 페이로드를 파싱해 정확 일치 검증에 사용합니다."""
+        self.assertTrue(sse_event.startswith("data: "))
+        raw_json = sse_event[len("data: ") :].strip()
+        parsed = json.loads(raw_json)
+        self.assertIsInstance(parsed, dict)
+        return parsed
 
     # -------------------------------------------------------------------------
     # 1. Router Edge Tests (Independent Route Contract Verification)
@@ -449,7 +462,8 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             result = await node_fn(empty_state)
             self.assertEqual(empty_state, state_snapshot)
             self.assertEqual(result.get("search_context"), "")
-            self.assertFalse(result.get("planner_failed"))
+            self.assertIn("planner_failed", result)
+            self.assertIs(result["planner_failed"], False)
             self.assertEqual(result.get("source_documents"), [])
         mock_get_svc.assert_not_called()
 
@@ -547,7 +561,8 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         passed_messages = mock_llm.ainvoke.call_args.args[0]
         self.assertIsInstance(passed_messages[0], SystemMessage)
         self.assertIn("프로젝트 A 진행 중.", passed_messages[0].content)
-        self.assertFalse(result.get("responder_failed", False))
+        self.assertIn("responder_failed", result)
+        self.assertIs(result["responder_failed"], False)
         self._assert_responder_wiring(result, llm_output)
 
     @patch("backend.agent.chat.nodes.get_chat_service")
@@ -627,7 +642,10 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         token_events = [e for e in events if '"type": "token"' in e]
         done_events = [e for e in events if "[DONE]" in e]
         self.assertEqual(len(token_events), 1)
-        self.assertIn(fallback_text, token_events[0])
+        self.assertEqual(
+            self._parse_sse_payload(token_events[0]),
+            {"type": "token", "data": fallback_text},
+        )
         self.assertEqual(len(done_events), 1)
         self.assertLess(events.index(token_events[0]), events.index(done_events[0]))
 
@@ -689,8 +707,10 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(token_entries), 1)
         token_sse, emitted_after_chain_end = token_entries[0]
         self.assertFalse(emitted_after_chain_end)
-        self.assertIn("스트리밍 청크 토큰", token_sse)
-        self.assertNotIn("체인 종료 최종 문자열", token_sse)
+        self.assertEqual(
+            self._parse_sse_payload(token_sse),
+            {"type": "token", "data": "스트리밍 청크 토큰"},
+        )
         assistant_call = mock_history_service.add_message.call_args_list[1]
         self.assertEqual(
             assistant_call.args, (_TEST_SESSION_ID, "assistant", "스트리밍 청크 토큰")
@@ -740,16 +760,25 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             events.append(sse)
 
         token_events = [e for e in events if '"type": "token"' in e]
-        self.assertEqual(len(token_events), 2)
-        self.assertIn("부분 청크", token_events[0])
-        self.assertIn(fallback_text, token_events[1])
+        replace_events = [e for e in events if '"type": "replace"' in e]
+        self.assertEqual(len(token_events), 1)
+        self.assertEqual(len(replace_events), 1)
+        self.assertEqual(
+            self._parse_sse_payload(token_events[0]),
+            {"type": "token", "data": "부분 청크"},
+        )
+        self.assertEqual(
+            self._parse_sse_payload(replace_events[0]),
+            {"type": "replace", "data": fallback_text},
+        )
+        self.assertLess(events.index(token_events[0]), events.index(replace_events[0]))
         assistant_call = mock_history_service.add_message.call_args_list[1]
         self.assertEqual(
             assistant_call.args, (_TEST_SESSION_ID, "assistant", fallback_text)
         )
 
     async def test_stream_agent_response_emits_responder_fallback(self) -> None:
-        """활성 /stream 어댑터(stream_agent_response)가 responder on_chain_end 폴백을 TokenChunk로 발행하고 정상 스트림은 중복 발행하지 않는지 검증."""
+        """활성 /stream 어댑터(stream_agent_response)가 responder 폴백을 상황에 맞게 TokenChunk/ReplaceChunk로 발행하고 정상 스트림은 중복 발행하지 않는지 검증."""
         from langchain_core.runnables import RunnableConfig  # type: ignore[import]
 
         from backend.agent.streaming import (  # type: ignore[import, import-untyped, reportMissingImports]
@@ -757,6 +786,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         )
         from backend.schemas.streaming import (  # type: ignore[import, import-untyped, reportMissingImports]
             DoneChunk,
+            ReplaceChunk,
             TokenChunk,
         )
 
@@ -838,13 +868,16 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             c async for c in stream_agent_response(mock_graph, {}, config)
         ]
         self.assertEqual(len(partial_fallback_chunks), 3)
+        first_partial_chunk = partial_fallback_chunks[0]
+        assert isinstance(first_partial_chunk, TokenChunk)
+        self.assertEqual(first_partial_chunk.data, "부분 청크")
         second_chunk = partial_fallback_chunks[1]
-        assert isinstance(second_chunk, TokenChunk)
+        assert isinstance(second_chunk, ReplaceChunk)
         self.assertEqual(second_chunk.data, fallback_text)
         self.assertIsInstance(partial_fallback_chunks[2], DoneChunk)
 
     async def test_save_chat_history_repairs_orphaned_user_turn_on_retry(self) -> None:
-        """user 메시지 저장 후 assistant 저장 실패로 고아 턴이 남았을 때 재시도 시 누락된 assistant 메시지만 복구 저장하는지 검증."""
+        """50개 이상 후속 메시지가 쌓인 고아 턴도 전체 조회(limit=0)로 식별해 누락된 assistant 메시지만 복구 저장하는지 검증."""
         from backend.api.models import (  # type: ignore[import, import-untyped, reportMissingImports]
             ChatMessage,
         )
@@ -856,8 +889,18 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             message_id=None,
             turn_id="turn-orphan-001",
         )
+        newer_messages = [
+            ChatMessage(
+                role="user" if i % 2 == 0 else "assistant",
+                content=f"후속 메시지 {i}",
+                timestamp=_TEST_FEEDBACK_TS,
+                message_id=f"msg-newer-{i}" if i % 2 == 1 else None,
+                turn_id=f"turn-newer-{i // 2}",
+            )
+            for i in range(60)
+        ]
         chat_svc, mock_history_service = self._build_test_chat_service(
-            existing_history=[orphaned_user_msg]
+            existing_history=[orphaned_user_msg, *newer_messages]
         )
 
         repaired = await chat_svc._save_chat_history(
@@ -869,6 +912,9 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertTrue(repaired)
+        mock_history_service.get_history.assert_awaited_once_with(
+            _TEST_SESSION_ID, limit=0
+        )
         mock_history_service.add_message.assert_called_once_with(
             _TEST_SESSION_ID,
             "assistant",
@@ -876,6 +922,113 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             message_id="msg-orphan-001",
             turn_id="turn-orphan-001",
         )
+
+    async def test_save_chat_history_serializes_concurrent_orphaned_turn_repairs(
+        self,
+    ) -> None:
+        """동일 고아 턴에 대한 동시 재시도가 락으로 직렬화되어 assistant 응답이 1회만 저장되는지 검증."""
+        from backend.api.models import (  # type: ignore[import, import-untyped, reportMissingImports]
+            ChatMessage,
+        )
+
+        stored_messages: List[ChatMessage] = [
+            ChatMessage(
+                role="user",
+                content="동시 재시도 질의",
+                timestamp=_TEST_FEEDBACK_TS,
+                message_id=None,
+                turn_id="turn-concurrent-001",
+            )
+        ]
+        chat_svc, mock_history_service = self._build_test_chat_service()
+
+        async def _get_history(session_id: str, limit: int = 20) -> List[ChatMessage]:
+            await asyncio.sleep(0)
+            if limit <= 0:
+                return list(stored_messages)
+            return stored_messages[-limit:]
+
+        async def _add_message(
+            session_id: str,
+            role: str,
+            content: str,
+            *,
+            message_id: Optional[str] = None,
+            turn_id: Optional[str] = None,
+        ) -> bool:
+            await asyncio.sleep(0)
+            stored_messages.append(
+                ChatMessage(
+                    role=role,
+                    content=content,
+                    timestamp=_TEST_FEEDBACK_TS,
+                    message_id=message_id,
+                    turn_id=turn_id,
+                )
+            )
+            return True
+
+        mock_history_service.get_history = AsyncMock(side_effect=_get_history)
+        mock_history_service.add_message = AsyncMock(side_effect=_add_message)
+
+        results = await asyncio.gather(
+            chat_svc._save_chat_history(
+                session_id=_TEST_SESSION_ID,
+                query="동시 재시도 질의",
+                full_content="동시 복구 답변",
+                message_id="msg-concurrent-001",
+                turn_id="turn-concurrent-001",
+            ),
+            chat_svc._save_chat_history(
+                session_id=_TEST_SESSION_ID,
+                query="동시 재시도 질의",
+                full_content="동시 복구 답변",
+                message_id="msg-concurrent-001",
+                turn_id="turn-concurrent-001",
+            ),
+        )
+
+        self.assertEqual(sorted(results), [False, True])
+        self.assertEqual(len(stored_messages), 2)
+        self.assertEqual(mock_history_service.add_message.await_count, 1)
+
+    async def test_chat_history_service_full_history_and_atomic_dedup(self) -> None:
+        """ChatHistoryService.get_history(limit=0) 전체 조회와 add_message 원자적 중복 방지를 검증."""
+        from backend.services.chat_history_service import (  # type: ignore[import, import-untyped, reportMissingImports]
+            ChatHistoryService,
+        )
+
+        history_svc = ChatHistoryService()
+        mock_redis = MagicMock()
+        mock_redis.lrange = AsyncMock(return_value=[])
+        mock_redis.eval = AsyncMock(return_value=0)
+
+        with (
+            patch(
+                "backend.services.chat_history_service.redis_client"
+            ) as mock_redis_client,
+            patch.object(
+                history_svc, "_touch_session", new_callable=AsyncMock
+            ) as mock_touch,
+        ):
+            mock_redis_client.is_connected.return_value = True
+            mock_redis_client.redis = mock_redis
+
+            await history_svc.get_history(_TEST_SESSION_ID, limit=0)
+            mock_redis.lrange.assert_awaited_once_with(
+                f"chat:history:{_TEST_SESSION_ID}", 0, -1
+            )
+
+            added = await history_svc.add_message(
+                _TEST_SESSION_ID,
+                "assistant",
+                "중복 방지 답변",
+                message_id="msg-dup-001",
+                turn_id="turn-dup-001",
+            )
+            self.assertIs(added, False)
+            mock_redis.eval.assert_awaited_once()
+            mock_touch.assert_not_awaited()
 
 
 if __name__ == "__main__":

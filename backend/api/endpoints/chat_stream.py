@@ -46,7 +46,13 @@ from backend.core.aws_client_wrapper import fetch_global_pepper
 from backend.core.config.streaming import StreamingConfig
 from backend.core.config_validator import GraphEngineConfig, PersonalizedRAGConfig
 from backend.graph import NetworkXGraphRepository
-from backend.schemas.streaming import DoneChunk, ErrorChunk, StreamChunk, TokenChunk
+from backend.schemas.streaming import (
+    DoneChunk,
+    ErrorChunk,
+    ReplaceChunk,
+    StreamChunk,
+    TokenChunk,
+)
 from backend.services.personalized_index_service import compute_hashed_user_id
 from backend.utils.common import get_chat_log_extra
 
@@ -333,8 +339,8 @@ async def stream_chat_endpoint(
             # asyncio.timeout: 전체 스트림에 명확한 타임아웃 범위 지정 (Python 3.11+)
             async with asyncio.timeout(timeout_secs):
                 async for chunk in stream_gen:
-                    # ── TokenChunk 처리 ───────────────────────────────────
-                    if isinstance(chunk, TokenChunk):
+                    # ── TokenChunk / ReplaceChunk 처리 ────────────────────
+                    if isinstance(chunk, (TokenChunk, ReplaceChunk)):
                         if first_token_time is None:
                             first_token_time = time.monotonic()
                             ttft_ms = (first_token_time - request_start) * 1000
@@ -378,7 +384,7 @@ async def stream_chat_endpoint(
                         break
 
                     # ── 알 수 없는 청크 타입 처리 (안전망) ────────────────────
-                    # TokenChunk / DoneChunk / ErrorChunk 외의 타입이 발행되면
+                    # TokenChunk / ReplaceChunk / DoneChunk / ErrorChunk 외의 타입이 발행되면
                     # 조용히 드랍되지 않도록 경고 로그 + 에러 이벤트로 가시화합니다.
                     #
                     # [설계 결정 - 즉시 중단(break)의 의도된 거동 및 안전성 검증]:
