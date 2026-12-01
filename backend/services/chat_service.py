@@ -546,6 +546,7 @@ Standalone Question:"""
         *,
         message_id: Optional[str] = None,
         turn_id: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> bool:
         """질의와 응답을 PII 마스킹 후 히스토리에 직렬화·멱등 저장합니다.
 
@@ -602,6 +603,7 @@ Standalone Question:"""
                     "user",
                     masked_query,
                     turn_id=effective_turn_id,
+                    user_id=user_id,
                 )
 
             masked_content = self._mask_pii(full_content)
@@ -611,6 +613,7 @@ Standalone Question:"""
                 masked_content,
                 message_id=effective_message_id,
                 turn_id=effective_turn_id,
+                user_id=user_id,
             )
             if assistant_added is False:
                 logger.info(
@@ -722,6 +725,7 @@ Standalone Question:"""
                 request_id=request_id,
                 turn_id=turn_id,
                 message_id=message_id,
+                user_id=user_id,
             )
 
     def _record_ttft_if_needed(
@@ -839,6 +843,7 @@ Standalone Question:"""
         request_id: Optional[str],
         turn_id: Optional[str],
         message_id: Optional[str],
+        user_id: Optional[str] = None,
     ) -> str:
         """스트림 정상 완료 시 대화 이력을 멱등 저장하고 done SSE 이벤트를 반환합니다."""
         if not (session_id and full_content_list):
@@ -859,6 +864,7 @@ Standalone Question:"""
             full_content,
             message_id=assistant_message_id,
             turn_id=stable_turn_id,
+            user_id=user_id,
         )
         return self._format_sse_event("done", message_id=assistant_message_id)
 

@@ -122,9 +122,16 @@ function handleSseEvent(
   return false;
 }
 
-function createUIChunkStream(backendRes: Response): ReadableStream<UIMessageChunk> {
+function createUIChunkStream(
+  backendRes: Response,
+  assistantMessageId: string,
+): ReadableStream<UIMessageChunk> {
   return new ReadableStream<UIMessageChunk>({
     async start(controller) {
+      controller.enqueue({
+        type: 'start',
+        messageId: assistantMessageId,
+      } as UIMessageChunk);
       const reader = backendRes.body?.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
@@ -296,6 +303,16 @@ export async function POST(req: Request) {
     }
 
     const queryText = getOnlyTextFromMessage(lastMessage);
+    const assistantMessageId =
+      typeof body.assistant_message_id === 'string' && body.assistant_message_id.trim()
+        ? body.assistant_message_id.trim()
+        : generateUniqueId();
+    const turnId =
+      typeof body.turn_id === 'string' && body.turn_id.trim()
+        ? body.turn_id.trim()
+        : lastMessage.id
+          ? `turn-${lastMessage.id}`
+          : assistantMessageId;
 
     const payload = {
       query: queryText,
@@ -303,6 +320,8 @@ export async function POST(req: Request) {
       session_id: body.session_id,
       k: body.k ?? CHAT_CONFIG.DEFAULT_K,
       alpha: body.alpha ?? CHAT_CONFIG.DEFAULT_ALPHA,
+      request_id: assistantMessageId,
+      turn_id: turnId,
     };
 
     let backendRes: Response | null = null;
@@ -335,7 +354,7 @@ export async function POST(req: Request) {
       return fallbackToGemini(messages);
     }
 
-    const chunkStream = createUIChunkStream(backendRes);
+    const chunkStream = createUIChunkStream(backendRes, assistantMessageId);
     return createUIMessageStreamResponse({ stream: chunkStream });
   } catch (error) {
     console.error('[Chat Proxy Error]', error);
