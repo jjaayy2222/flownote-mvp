@@ -47,7 +47,7 @@ _DEDUP_FALLBACK_SCAN_LIMIT = 20
 # 피드백 통계 최대 반환 건수 (DRY: 엔드포인트와 서비스 계층 단일 진실 공급원)
 MAX_FEEDBACK_STATS_LIMIT = 500
 
-# 동일 (role, turn_id) 또는 message_id의 중복 저장을 Redis Set(O(1)) + bounded tail fallback으로 차단하는 Lua 스크립트
+# 동일 (role, turn_id) 또는 message_id의 중복 저장을 Redis Set(O(1)) + 레거시/만료 백필로 차단하는 Lua 스크립트
 _ATOMIC_ADD_MESSAGE_LUA = """
 local key = KEYS[1]
 local dedup_key = KEYS[2]
@@ -77,23 +77,42 @@ if turn_id ~= "" then
 end
 
 if turn_id ~= "" or message_id ~= "" then
-    local tail = redis.call("LRANGE", key, -tail_limit, -1)
-    for _, raw in ipairs(tail) do
+    local dedup_exists = redis.call("EXISTS", dedup_key)
+    local items = nil
+    if dedup_exists == 0 then
+        -- dedup Set이 없거나 만료된 세션은 1회 전체 스캔으로 기존 식별자를 백필해 20개 이전 턴도 누락 없이 차단
+        items = redis.call("LRANGE", key, 0, -1)
+    else
+        items = redis.call("LRANGE", key, -tail_limit, -1)
+    end
+    local dup_found = false
+    for _, raw in ipairs(items) do
         local ok, msg = pcall(cjson.decode, raw)
         if ok and type(msg) == "table" then
+            if dedup_exists == 0 then
+                if type(msg["message_id"]) == "string" and msg["message_id"] ~= "" then
+                    redis.call("SADD", dedup_key, "msg:" .. msg["message_id"])
+                end
+                if type(msg["turn_id"]) == "string" and msg["turn_id"] ~= "" and type(msg["role"]) == "string" then
+                    redis.call("SADD", dedup_key, "turn:" .. msg["role"] .. ":" .. msg["turn_id"])
+                end
+            end
             local matched_msg = (message_id ~= "" and msg["message_id"] == message_id)
             local matched_turn = (turn_id ~= "" and msg["role"] == role and msg["turn_id"] == turn_id)
             if matched_msg or matched_turn then
-                if msg_token ~= "" then
-                    redis.call("SADD", dedup_key, msg_token)
-                end
-                if turn_token ~= "" then
-                    redis.call("SADD", dedup_key, turn_token)
-                end
-                redis.call("EXPIRE", dedup_key, ttl)
-                return 0
+                dup_found = true
             end
         end
+    end
+    if dup_found then
+        if msg_token ~= "" then
+            redis.call("SADD", dedup_key, msg_token)
+        end
+        if turn_token ~= "" then
+            redis.call("SADD", dedup_key, turn_token)
+        end
+        redis.call("EXPIRE", dedup_key, ttl)
+        return 0
     end
 end
 
@@ -111,11 +130,87 @@ end
 return 1
 """
 
-# 세션 히스토리·dedup Set·메타·ZSET 역색인을 단일 원자 연산으로 삭제하는 Lua 스크립트
+# 히스토리가 아직 존재할 때만 세션 메타 및 ZSET을 원자적으로 갱신해 clear_history 후 빈 세션 부활 방지
+_ATOMIC_TOUCH_IF_HISTORY_EXISTS_LUA = """
+local history_key = KEYS[1]
+local meta_key = KEYS[2]
+local user_sessions_key = KEYS[3]
+local meta_json = ARGV[1]
+local ttl = tonumber(ARGV[2])
+local session_id = ARGV[3]
+local score = tonumber(ARGV[4])
+local has_user_id = ARGV[5]
+
+if redis.call("EXISTS", history_key) == 0 then
+    return 0
+end
+
+redis.call("SET", meta_key, meta_json)
+redis.call("EXPIRE", meta_key, ttl)
+if has_user_id == "1" then
+    redis.call("ZADD", user_sessions_key, score, session_id)
+    redis.call("EXPIRE", user_sessions_key, ttl)
+end
+return 1
+"""
+
+# 세션 히스토리·dedup Set·메타·최신 소유자 ZSET 역색인을 단일 원자 연산으로 삭제하는 Lua 스크립트
 _ATOMIC_CLEAR_HISTORY_LUA = """
-redis.call("DEL", KEYS[1], KEYS[2], KEYS[3])
-if ARGV[1] ~= "" then
-    redis.call("ZREM", KEYS[4], ARGV[1])
+local history_key = KEYS[1]
+local dedup_key = KEYS[2]
+local meta_key = KEYS[3]
+local explicit_zset_key = KEYS[4]
+local session_id = ARGV[1]
+local user_sessions_prefix = ARGV[2]
+local explicit_user_id = ARGV[3]
+
+local meta_raw = redis.call("GET", meta_key)
+if meta_raw then
+    local ok, meta = pcall(cjson.decode, meta_raw)
+    if ok and type(meta) == "table" and type(meta["user_id"]) == "string" and meta["user_id"] ~= "" then
+        redis.call("ZREM", user_sessions_prefix .. meta["user_id"], session_id)
+    end
+end
+if explicit_user_id ~= "" then
+    redis.call("ZREM", explicit_zset_key, session_id)
+end
+
+redis.call("DEL", history_key, dedup_key, meta_key)
+return 1
+"""
+
+# 신규 세션 소유권을 원자적으로 선점하고, 기존 세션은 fail-closed로 소유자 일치 여부만 허용하는 Lua 스크립트
+_ATOMIC_CLAIM_SESSION_OWNER_LUA = """
+local meta_key = KEYS[1]
+local user_sessions_key = KEYS[2]
+local caller_user_id = ARGV[1]
+local meta_json = ARGV[2]
+local ttl = tonumber(ARGV[3])
+local session_id = ARGV[4]
+local score = tonumber(ARGV[5])
+
+if caller_user_id == "" then
+    return 0
+end
+
+local existing_raw = redis.call("GET", meta_key)
+if not existing_raw then
+    redis.call("SET", meta_key, meta_json)
+    redis.call("EXPIRE", meta_key, ttl)
+    redis.call("ZADD", user_sessions_key, score, session_id)
+    redis.call("EXPIRE", user_sessions_key, ttl)
+    return 1
+end
+
+local ok, meta = pcall(cjson.decode, existing_raw)
+if not ok or type(meta) ~= "table" then
+    return 0
+end
+if type(meta["user_id"]) ~= "string" or meta["user_id"] == "" then
+    return 0
+end
+if meta["user_id"] ~= caller_user_id then
+    return 0
 end
 return 1
 """
@@ -413,11 +508,12 @@ class ChatHistoryService:
         new_preview: Optional[str] = None,
         now: Optional[datetime] = None,
         force_meta: Optional[Dict[str, Any]] = None,
+        require_history_exists: bool = False,
     ) -> None:
         """세션 메타와 ZSET score를 단일 지점에서 갱신하는 오케스트레이터.
 
-        _build_session_meta로 메타를 구성하고 _save_session_meta로 저장한 뒤,
-        _update_session_index로 ZSET score를 갱신한다.
+        require_history_exists=True이면 history_key가 아직 존재할 때만
+        원자적으로 메타·ZSET을 갱신하여 clear_history 이후 빈 세션 부활을 차단한다.
         """
         now = now or _now_utc()
         meta = await self._build_session_meta(
@@ -427,8 +523,29 @@ class ChatHistoryService:
             now=now,
             force_meta=force_meta,
         )
+        effective_user_id = meta.get("user_id")
+        if require_history_exists:
+            user_sessions_key = (
+                self._user_sessions_key(effective_user_id)
+                if effective_user_id
+                else self._user_sessions_key("__none__")
+            )
+            await self._redis.eval(
+                _ATOMIC_TOUCH_IF_HISTORY_EXISTS_LUA,
+                3,
+                self._history_key(session_id),
+                self._session_meta_key(session_id),
+                user_sessions_key,
+                json.dumps(meta, ensure_ascii=False),
+                str(self.ttl),
+                session_id,
+                str(now.timestamp()),
+                "1" if effective_user_id else "0",
+            )
+            return
+
         await self._save_session_meta(session_id, meta)
-        await self._update_session_index(session_id, meta.get("user_id"), now)
+        await self._update_session_index(session_id, effective_user_id, now)
 
     # ── 공개 API ───────────────────────────────────────────────
 
@@ -645,16 +762,42 @@ class ChatHistoryService:
 
             if added:
                 await self._touch_session(
-                    session_id, user_id=user_id, new_preview=content, now=now
+                    session_id,
+                    user_id=user_id,
+                    new_preview=content,
+                    now=now,
+                    require_history_exists=True,
                 )
             else:
-                # 중복 재시도가 기존 preview나 활성 순서를 덮어쓰지 않도록
-                # 메타데이터가 실제로 누락된 경우에만 최소 복구를 수행합니다.
+                # 중복 재시도가 기존 preview나 활성 순서를 덮어쓰지 않도록 보호하면서도,
+                # 누락된 메타데이터 또는 누락된 ZSET 인덱스 항목만 안전하게 복구합니다.
                 existing_meta = await self._get_session_meta(session_id)
                 if existing_meta is None:
                     await self._touch_session(
-                        session_id, user_id=user_id, new_preview=content, now=now
+                        session_id,
+                        user_id=user_id,
+                        new_preview=content,
+                        now=now,
+                        require_history_exists=True,
                     )
+                else:
+                    owner = user_id or existing_meta.get("user_id")
+                    if owner:
+                        user_sessions_key = self._user_sessions_key(owner)
+                        existing_score = await self._redis.zscore(
+                            user_sessions_key, session_id
+                        )
+                        if existing_score is None:
+                            raw_last_active = existing_meta.get("last_active_at")
+                            repair_dt = now
+                            if isinstance(raw_last_active, str):
+                                try:
+                                    repair_dt = datetime.fromisoformat(raw_last_active)
+                                except ValueError:
+                                    repair_dt = now
+                            await self._update_session_index(
+                                session_id, owner, repair_dt
+                            )
             return added
 
         except (
@@ -710,10 +853,12 @@ class ChatHistoryService:
                 )
 
             # 롤링 배포, dedup Set 만료, 또는 도입 이전 레거시 히스토리 호환을 위해
-            # Set에 없는 경우 최근 bounded tail(_DEDUP_FALLBACK_SCAN_LIMIT)만 O(1) 보완 조회합니다.
+            # Set에 없는 경우 dedup Set 유무에 따라 전체(미존재 시) 또는 최근 tail(존재 시)을 보완 조회합니다.
             if not user_saved or not assistant_saved:
+                dedup_exists = await self._redis.exists(dedup_key)
+                range_start = -_DEDUP_FALLBACK_SCAN_LIMIT if dedup_exists else 0
                 tail_raw = await self._redis.lrange(
-                    self._history_key(session_id), -_DEDUP_FALLBACK_SCAN_LIMIT, -1
+                    self._history_key(session_id), range_start, -1
                 )
                 for raw in tail_raw:
                     msg = self._parse_message(raw)
@@ -817,17 +962,35 @@ class ChatHistoryService:
             )
 
     async def verify_session_owner(self, session_id: str, user_id: str) -> bool:
-        """기존 세션 메타데이터가 존재할 경우 호출자(user_id) 소유 여부를 검증합니다."""
-        if not session_id or not session_id.strip():
+        """세션 소유권을 원자적으로 검증하거나 신규 세션의 소유권을 fail-closed로 선점합니다."""
+        if (
+            not session_id
+            or not session_id.strip()
+            or not user_id
+            or not user_id.strip()
+        ):
             return False
         await self._ensure_connected("verify_session_owner")
-        meta = await self._get_session_meta(session_id)
-        if not meta:
-            return True
-        owner = meta.get("user_id")
-        if owner and owner != user_id:
-            return False
-        return True
+        now = _now_utc()
+        now_iso = now.isoformat()
+        initial_meta = {
+            "session_id": session_id,
+            "user_id": user_id,
+            "created_at": now_iso,
+            "last_active_at": now_iso,
+        }
+        claimed_raw = await self._redis.eval(
+            _ATOMIC_CLAIM_SESSION_OWNER_LUA,
+            2,
+            self._session_meta_key(session_id),
+            self._user_sessions_key(user_id),
+            user_id,
+            json.dumps(initial_meta, ensure_ascii=False),
+            str(self.ttl),
+            session_id,
+            str(now.timestamp()),
+        )
+        return bool(int(claimed_raw))
 
     async def clear_history(
         self, session_id: str, user_id: Optional[str] = None
@@ -846,16 +1009,10 @@ class ChatHistoryService:
         try:
             await self._ensure_connected("clear_history")
 
-            # user_id 미전달 시 메타에서 복원하여 ZSET도 완전 정리
-            effective_user_id = user_id
-            if not effective_user_id:
-                meta = await self._get_session_meta(session_id)
-                if meta:
-                    effective_user_id = meta.get("user_id")
-
-            user_sessions_key = (
-                self._user_sessions_key(effective_user_id)
-                if effective_user_id
+            explicit_user_id = user_id.strip() if (user_id and user_id.strip()) else ""
+            explicit_zset_key = (
+                self._user_sessions_key(explicit_user_id)
+                if explicit_user_id
                 else self._user_sessions_key("__none__")
             )
             await self._redis.eval(
@@ -864,8 +1021,10 @@ class ChatHistoryService:
                 self._history_key(session_id),
                 self._dedup_key(session_id),
                 self._session_meta_key(session_id),
-                user_sessions_key,
-                session_id if effective_user_id else "",
+                explicit_zset_key,
+                session_id,
+                _USER_SESSIONS_PREFIX,
+                explicit_user_id,
             )
 
         except (

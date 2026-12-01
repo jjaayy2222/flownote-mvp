@@ -216,13 +216,41 @@ async def stream_chat_endpoint(
         extra=get_chat_log_extra(body),
     )
 
-    # 타인의 session_id로 히스토리가 오염되지 않도록 기존 세션 소유권 사전 검증
+    # Authorization Bearer 토큰이 제공된 경우 인증된 주체(user_id)를 우선 검증
+    effective_user_id = body.user_id
+    auth_header = request.headers.get("Authorization")
+    if isinstance(auth_header, str) and auth_header.strip():
+        from backend.api.deps import verify_token
+
+        scheme, _, token = auth_header.strip().partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid authorization header format.",
+            )
+        token_payload = verify_token(token.strip())
+        principal_id = str(
+            token_payload.get("sub") or token_payload.get("user_id") or ""
+        ).strip()
+        if not principal_id:
+            raise HTTPException(
+                status_code=401,
+                detail="Authenticated principal missing user identity.",
+            )
+        if body.user_id and body.user_id != principal_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Access denied: caller identity mismatch.",
+            )
+        effective_user_id = principal_id
+
+    # 타인의 session_id로 히스토리가 오염되지 않도록 기존 세션 소유권 사전 검증 및 신규 세션 원자적 선점
     if body.session_id and body.session_id.strip():
         from backend.services.chat_service import get_chat_service
 
         chat_svc_for_auth = get_chat_service()
         is_owner = await chat_svc_for_auth.chat_history_service.verify_session_owner(
-            body.session_id, body.user_id
+            body.session_id, effective_user_id
         )
         if not is_owner:
             raise HTTPException(
@@ -345,7 +373,7 @@ async def stream_chat_endpoint(
                                     full_content=final_content,
                                     message_id=body.request_id,
                                     turn_id=body.turn_id,
-                                    user_id=body.user_id,
+                                    user_id=effective_user_id,
                                 )
                             except Exception as save_exc:
                                 if is_system_error(save_exc):

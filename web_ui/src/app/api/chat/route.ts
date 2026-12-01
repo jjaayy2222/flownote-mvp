@@ -306,7 +306,9 @@ export async function POST(req: Request) {
     const assistantMessageId =
       typeof body.assistant_message_id === 'string' && body.assistant_message_id.trim()
         ? body.assistant_message_id.trim()
-        : generateUniqueId();
+        : lastMessage.id
+          ? `asst-${lastMessage.id}`
+          : generateUniqueId();
     const turnId =
       typeof body.turn_id === 'string' && body.turn_id.trim()
         ? body.turn_id.trim()
@@ -334,6 +336,14 @@ export async function POST(req: Request) {
         body: JSON.stringify(payload),
         signal: req.signal || undefined,
       });
+
+      if (backendRes.status === 401 || backendRes.status === 403) {
+        const errBody = await backendRes.json().catch(() => ({ detail: 'Access denied.' }));
+        return NextResponse.json(
+          { error: typeof errBody?.detail === 'string' ? errBody.detail : 'Access denied.' },
+          { status: backendRes.status },
+        );
+      }
 
       if (!backendRes.ok) {
         console.warn(`[Chat Proxy] Backend returned ${backendRes.status}, falling back to Gemini...`);
