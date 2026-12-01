@@ -33,7 +33,7 @@ from typing import Any, AsyncGenerator
 import anyio
 import anyio.to_thread
 from cachetools import TTLCache  # type: ignore[import, import-untyped]
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
@@ -216,6 +216,20 @@ async def stream_chat_endpoint(
         extra=get_chat_log_extra(body),
     )
 
+    # 타인의 session_id로 히스토리가 오염되지 않도록 기존 세션 소유권 사전 검증
+    if body.session_id and body.session_id.strip():
+        from backend.services.chat_service import get_chat_service
+
+        chat_svc_for_auth = get_chat_service()
+        is_owner = await chat_svc_for_auth.chat_history_service.verify_session_owner(
+            body.session_id, body.user_id
+        )
+        if not is_owner:
+            raise HTTPException(
+                status_code=403,
+                detail="Access denied: session belongs to another user.",
+            )
+
     # ── 마이그레이션 트리거 모니터링 (3단계) ──────────────────────────────────────────
     try:
         # [설계결정] DB 연동 전까지 user_id를 이용해 임시 salt 구성
@@ -318,14 +332,20 @@ async def stream_chat_endpoint(
                     elif isinstance(chunk, ReplaceChunk):
                         accumulated_tokens[:] = [chunk.data]
                     elif isinstance(chunk, DoneChunk):
-                        if body.session_id and body.session_id.strip():
+                        final_content = "".join(accumulated_tokens)
+                        if (
+                            body.session_id
+                            and body.session_id.strip()
+                            and final_content.strip()
+                        ):
                             try:
                                 await chat_service._save_chat_history(
                                     session_id=body.session_id,
                                     query=body.query,
-                                    full_content="".join(accumulated_tokens),
+                                    full_content=final_content,
                                     message_id=body.request_id,
                                     turn_id=body.turn_id,
+                                    user_id=body.user_id,
                                 )
                             except Exception as save_exc:
                                 if is_system_error(save_exc):
@@ -336,6 +356,16 @@ async def stream_chat_endpoint(
                                     save_exc,
                                     include_traceback=True,
                                 )
+                                yield ErrorChunk(
+                                    code="HISTORY_SAVE_FAILED",
+                                    message=_ERROR_MSG_INTERNAL,
+                                )
+                                return
+                        elif body.session_id and body.session_id.strip():
+                            logger.warning(
+                                "%s[HISTORY] Skipping history persistence for empty response.",
+                                _LOG_TAG,
+                            )
                     yield chunk
 
             except Exception as exc:
