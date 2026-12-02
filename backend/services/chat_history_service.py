@@ -154,21 +154,29 @@ end
 return 1
 """
 
-# 세션 히스토리·dedup Set·메타·최신 소유자 ZSET 역색인을 단일 원자 연산으로 삭제하는 Lua 스크립트
+# 세션 히스토리·dedup Set·메타·선언된 소유자 ZSET 역색인을 단일 원자 연산으로 삭제하는 Lua 스크립트 (Redis Cluster KEYS 규약 준수)
 _ATOMIC_CLEAR_HISTORY_LUA = """
 local history_key = KEYS[1]
 local dedup_key = KEYS[2]
 local meta_key = KEYS[3]
 local explicit_zset_key = KEYS[4]
+local meta_zset_key = KEYS[5]
 local session_id = ARGV[1]
-local user_sessions_prefix = ARGV[2]
-local explicit_user_id = ARGV[3]
+local explicit_user_id = ARGV[2]
+local expected_meta_user_id = ARGV[3]
 
 local meta_raw = redis.call("GET", meta_key)
 if meta_raw then
     local ok, meta = pcall(cjson.decode, meta_raw)
     if ok and type(meta) == "table" and type(meta["user_id"]) == "string" and meta["user_id"] ~= "" then
-        redis.call("ZREM", user_sessions_prefix .. meta["user_id"], session_id)
+        local latest_owner = meta["user_id"]
+        if latest_owner ~= expected_meta_user_id and latest_owner ~= explicit_user_id then
+            -- 극히 드문 동시 소유자 변경 경합: 호출자가 최신 owner의 KEYS[5]로 재시도하도록 중단
+            return 0
+        end
+        if latest_owner == expected_meta_user_id then
+            redis.call("ZREM", meta_zset_key, session_id)
+        end
     end
 end
 if explicit_user_id ~= "" then
@@ -176,6 +184,36 @@ if explicit_user_id ~= "" then
 end
 
 redis.call("DEL", history_key, dedup_key, meta_key)
+return 1
+"""
+
+# 히스토리가 전혀 저장되지 않은 빈 세션만 안전하게 정리하는 Lua 스크립트
+_ATOMIC_CLEANUP_EMPTY_SESSION_LUA = """
+local history_key = KEYS[1]
+local meta_key = KEYS[2]
+local user_sessions_key = KEYS[3]
+local session_id = ARGV[1]
+local caller_user_id = ARGV[2]
+
+if redis.call("EXISTS", history_key) == 1 then
+    return 0
+end
+
+local meta_raw = redis.call("GET", meta_key)
+if not meta_raw then
+    return 0
+end
+
+local ok, meta = pcall(cjson.decode, meta_raw)
+if not ok or type(meta) ~= "table" then
+    return 0
+end
+if meta["user_id"] ~= caller_user_id or meta["preview"] ~= nil then
+    return 0
+end
+
+redis.call("DEL", meta_key)
+redis.call("ZREM", user_sessions_key, session_id)
 return 1
 """
 
@@ -860,31 +898,45 @@ class ChatHistoryService:
                 tail_raw = await self._redis.lrange(
                     self._history_key(session_id), range_start, -1
                 )
+                backfill_tokens: List[str] = []
                 for raw in tail_raw:
                     msg = self._parse_message(raw)
                     if msg is None:
                         continue
+                    msg_role = msg.get("role")
+                    msg_turn_id = msg.get("turn_id")
+                    msg_id = msg.get("message_id")
+                    if not dedup_exists:
+                        if isinstance(msg_id, str) and msg_id:
+                            backfill_tokens.append(f"msg:{msg_id}")
+                        if (
+                            isinstance(msg_turn_id, str)
+                            and msg_turn_id
+                            and isinstance(msg_role, str)
+                            and msg_role
+                        ):
+                            backfill_tokens.append(f"turn:{msg_role}:{msg_turn_id}")
                     if (
                         not user_saved
                         and clean_turn_id
-                        and msg.get("role") == "user"
-                        and msg.get("turn_id") == clean_turn_id
+                        and msg_role == "user"
+                        and msg_turn_id == clean_turn_id
                     ):
                         user_saved = True
                     if not assistant_saved and (
                         (
                             clean_turn_id
-                            and msg.get("role") == "assistant"
-                            and msg.get("turn_id") == clean_turn_id
+                            and msg_role == "assistant"
+                            and msg_turn_id == clean_turn_id
                         )
-                        or (
-                            clean_message_id
-                            and msg.get("message_id") == clean_message_id
-                        )
+                        or (clean_message_id and msg_id == clean_message_id)
                     ):
                         assistant_saved = True
-                    if user_saved and assistant_saved:
+                    if (user_saved and assistant_saved) and dedup_exists:
                         break
+                if not dedup_exists and backfill_tokens:
+                    await self._redis.sadd(dedup_key, *backfill_tokens)
+                    await self._redis.expire(dedup_key, self.ttl)
             return user_saved, assistant_saved
         except (
             redis.exceptions.RedisError,
@@ -992,6 +1044,29 @@ class ChatHistoryService:
         )
         return bool(int(claimed_raw))
 
+    async def cleanup_empty_claimed_session(
+        self, session_id: str, user_id: str
+    ) -> bool:
+        """히스토리가 전혀 저장되지 않은 선점 빈 세션 메타·ZSET을 안전하게 정리합니다."""
+        if (
+            not session_id
+            or not session_id.strip()
+            or not user_id
+            or not user_id.strip()
+        ):
+            return False
+        await self._ensure_connected("cleanup_empty_claimed_session")
+        cleaned_raw = await self._redis.eval(
+            _ATOMIC_CLEANUP_EMPTY_SESSION_LUA,
+            3,
+            self._history_key(session_id),
+            self._session_meta_key(session_id),
+            self._user_sessions_key(user_id),
+            session_id,
+            user_id,
+        )
+        return bool(int(cleaned_raw))
+
     async def clear_history(
         self, session_id: str, user_id: Optional[str] = None
     ) -> None:
@@ -1015,17 +1090,32 @@ class ChatHistoryService:
                 if explicit_user_id
                 else self._user_sessions_key("__none__")
             )
-            await self._redis.eval(
-                _ATOMIC_CLEAR_HISTORY_LUA,
-                4,
-                self._history_key(session_id),
-                self._dedup_key(session_id),
-                self._session_meta_key(session_id),
-                explicit_zset_key,
-                session_id,
-                _USER_SESSIONS_PREFIX,
-                explicit_user_id,
-            )
+            for _ in range(3):
+                meta = await self._get_session_meta(session_id)
+                meta_owner = (
+                    str(meta.get("user_id")).strip()
+                    if isinstance(meta, dict) and meta.get("user_id")
+                    else ""
+                )
+                meta_zset_key = (
+                    self._user_sessions_key(meta_owner)
+                    if meta_owner
+                    else self._user_sessions_key("__none__")
+                )
+                cleared_raw = await self._redis.eval(
+                    _ATOMIC_CLEAR_HISTORY_LUA,
+                    5,
+                    self._history_key(session_id),
+                    self._dedup_key(session_id),
+                    self._session_meta_key(session_id),
+                    explicit_zset_key,
+                    meta_zset_key,
+                    session_id,
+                    explicit_user_id,
+                    meta_owner,
+                )
+                if int(cleared_raw) == 1:
+                    break
 
         except (
             redis.exceptions.RedisError,

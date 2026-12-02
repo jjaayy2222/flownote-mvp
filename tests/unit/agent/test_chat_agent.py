@@ -1125,6 +1125,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         from backend.services.chat_history_service import (  # type: ignore[import, import-untyped, reportMissingImports]
             _ATOMIC_ADD_MESSAGE_LUA,
             _ATOMIC_CLAIM_SESSION_OWNER_LUA,
+            _ATOMIC_CLEANUP_EMPTY_SESSION_LUA,
             _ATOMIC_CLEAR_HISTORY_LUA,
             _ATOMIC_TOUCH_IF_HISTORY_EXISTS_LUA,
             ChatHistoryService,
@@ -1233,21 +1234,40 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     redis_zsets.setdefault(zset_key, {})[sid] = float(score_str)
                 return 1
             if script == _ATOMIC_CLEAR_HISTORY_LUA:
-                self.assertEqual(numkeys, 4)
-                hist_key, dedup_key, meta_key, explicit_zset_key = args[:4]
-                sid, user_prefix, explicit_uid = args[4:7]
+                self.assertEqual(numkeys, 5)
+                hist_key, dedup_key, meta_key, explicit_zset_key, meta_zset_key = args[
+                    :5
+                ]
+                sid, explicit_uid, expected_meta_uid = args[5:8]
                 meta_raw = redis_kv.get(meta_key)
                 if meta_raw:
                     meta = json.loads(meta_raw)
                     if isinstance(meta, dict) and isinstance(meta.get("user_id"), str):
-                        redis_zsets.get(f"{user_prefix}{meta['user_id']}", {}).pop(
-                            sid, None
-                        )
+                        latest_owner = meta["user_id"]
+                        if latest_owner not in (expected_meta_uid, explicit_uid):
+                            return 0
+                        if latest_owner == expected_meta_uid:
+                            redis_zsets.get(meta_zset_key, {}).pop(sid, None)
                 if explicit_uid:
                     redis_zsets.get(explicit_zset_key, {}).pop(sid, None)
                 redis_lists.pop(hist_key, None)
                 redis_sets.pop(dedup_key, None)
                 redis_kv.pop(meta_key, None)
+                return 1
+            if script == _ATOMIC_CLEANUP_EMPTY_SESSION_LUA:
+                self.assertEqual(numkeys, 3)
+                hist_key, meta_key, zset_key = args[:3]
+                sid, caller_uid = args[3:5]
+                if hist_key in redis_lists:
+                    return 0
+                meta_raw = redis_kv.get(meta_key)
+                if not meta_raw:
+                    return 0
+                meta = json.loads(meta_raw)
+                if meta.get("user_id") != caller_uid or meta.get("preview") is not None:
+                    return 0
+                redis_kv.pop(meta_key, None)
+                redis_zsets.get(zset_key, {}).pop(sid, None)
                 return 1
             if script == _ATOMIC_CLAIM_SESSION_OWNER_LUA:
                 self.assertEqual(numkeys, 2)
@@ -1269,10 +1289,17 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 return 1 if meta.get("user_id") == caller_uid else 0
             raise AssertionError(f"Unexpected Lua script passed to eval: {script}")
 
+        async def _sadd(key: str, *members: str) -> int:
+            s = redis_sets.setdefault(key, set())
+            before = len(s)
+            s.update(members)
+            return len(s) - before
+
         mock_redis = MagicMock()
         mock_redis.lrange = AsyncMock(side_effect=_lrange)
         mock_redis.exists = AsyncMock(side_effect=_exists)
         mock_redis.sismember = AsyncMock(side_effect=_sismember)
+        mock_redis.sadd = AsyncMock(side_effect=_sadd)
         mock_redis.rpush = AsyncMock(side_effect=_rpush)
         mock_redis.get = AsyncMock(side_effect=_get)
         mock_redis.zscore = AsyncMock(side_effect=_zscore)
@@ -1367,6 +1394,37 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIs(u_fb, True)
             self.assertIs(a_fb, True)
+            # get_turn_commit_state가 백필했으므로 이후 조회는 lrange 없이 O(1) sismember만 수행
+            mock_redis.lrange.reset_mock()
+            u_cached, a_cached = await history_svc.get_turn_commit_state(
+                _TEST_SESSION_ID,
+                turn_id="turn-dup-001",
+                message_id="msg-dup-001",
+            )
+            self.assertIs(u_cached, True)
+            self.assertIs(a_cached, True)
+            mock_redis.lrange.assert_not_awaited()
+
+            # 5-1) 빈 선점 세션 정리 검증 (히스토리 있는 세션은 유지, 빈 세션만 삭제)
+            self.assertIs(
+                await history_svc.cleanup_empty_claimed_session(
+                    _TEST_SESSION_ID, "user-1"
+                ),
+                False,
+            )
+            await history_svc.verify_session_owner("empty-claimed-session", "user-1")
+            self.assertIn("chat:session:meta:empty-claimed-session", redis_kv)
+            self.assertIs(
+                await history_svc.cleanup_empty_claimed_session(
+                    "empty-claimed-session", "user-1"
+                ),
+                True,
+            )
+            self.assertNotIn("chat:session:meta:empty-claimed-session", redis_kv)
+            self.assertNotIn(
+                "empty-claimed-session",
+                redis_zsets.get("chat:user:sessions:user-1", {}),
+            )
 
             # 6) limit=None 전체 조회 반환 결과 검증
             full_history = await history_svc.get_history(_TEST_SESSION_ID, limit=None)
@@ -1410,6 +1468,9 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         mock_chat_service.chat_history_service = MagicMock()
         mock_chat_service.chat_history_service.verify_session_owner = AsyncMock(
             side_effect=_verify_owner
+        )
+        mock_chat_service.chat_history_service.cleanup_empty_claimed_session = (
+            AsyncMock(return_value=True)
         )
         mock_chat_service.build_agent_state_and_graph = AsyncMock(
             return_value=({}, MagicMock())
@@ -1541,6 +1602,72 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         assert isinstance(last_empty_event, dict)
         self.assertEqual(last_empty_event["event"], "done")
         mock_chat_service._save_chat_history.assert_not_awaited()
+        mock_chat_service.chat_history_service.cleanup_empty_claimed_session.assert_awaited_with(
+            _TEST_SESSION_ID, "test-user"
+        )
+
+        # Bearer 토큰 인증 주체(verify_token -> {"id": ...}) 검증 및 불일치(403) 차단 검증
+        auth_request = MagicMock(spec=Request)
+        auth_request.headers = {"Authorization": "Bearer valid-jwt-token"}
+        auth_request.is_disconnected = AsyncMock(return_value=False)
+        auth_body = body.model_copy(update={"user_id": "auth-user-1"})
+
+        async def _verify_auth_owner(sid: str, uid: str) -> bool:
+            return sid == _TEST_SESSION_ID and uid == "auth-user-1"
+
+        mock_chat_service.chat_history_service.verify_session_owner = AsyncMock(
+            side_effect=_verify_auth_owner
+        )
+        with (
+            patch(
+                "backend.api.deps.verify_token",
+                return_value={
+                    "id": "auth-user-1",
+                    "username": "auth-user-1",
+                    "role": "user",
+                },
+            ),
+            patch(
+                "backend.api.endpoints.chat_stream.get_cached_global_pepper",
+                new_callable=AsyncMock,
+                return_value="test-pepper",
+            ),
+            patch(
+                "backend.services.chat_service.get_chat_service",
+                return_value=mock_chat_service,
+            ),
+            patch(
+                "backend.agent.streaming.stream_agent_response",
+                side_effect=_fake_stream,
+            ),
+        ):
+            auth_response = await stream_chat_endpoint(
+                request=auth_request,
+                body=auth_body,
+                current_sse_count=1,
+            )
+            _ = [ev async for ev in auth_response.body_iterator]
+        mock_chat_service.chat_history_service.verify_session_owner.assert_awaited_with(
+            _TEST_SESSION_ID, "auth-user-1"
+        )
+
+        with (
+            patch(
+                "backend.api.deps.verify_token",
+                return_value={
+                    "id": "auth-user-1",
+                    "username": "auth-user-1",
+                    "role": "user",
+                },
+            ),
+            self.assertRaises(HTTPException) as mismatch_ctx,
+        ):
+            await stream_chat_endpoint(
+                request=auth_request,
+                body=body.model_copy(update={"user_id": "spoofed-user"}),
+                current_sse_count=1,
+            )
+        self.assertEqual(mismatch_ctx.exception.status_code, 403)
 
 
 if __name__ == "__main__":

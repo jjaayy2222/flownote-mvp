@@ -229,9 +229,10 @@ async def stream_chat_endpoint(
                 detail="Invalid authorization header format.",
             )
         token_payload = verify_token(token.strip())
-        principal_id = str(
-            token_payload.get("sub") or token_payload.get("user_id") or ""
-        ).strip()
+        raw_principal = token_payload.get("id")
+        if raw_principal is None or str(raw_principal).strip() == "":
+            raw_principal = token_payload.get("username") or token_payload.get("sub")
+        principal_id = str(raw_principal or "").strip()
         if not principal_id:
             raise HTTPException(
                 status_code=401,
@@ -308,6 +309,7 @@ async def stream_chat_endpoint(
         request_start: float = time.monotonic()
         first_token_time: float | None = None
         chunk_count: int = 0
+        history_saved: bool = False
 
         # ── 내부 청크 제너레이터 ─────────────────────────────────────────────
         async def _chunk_stream() -> AsyncGenerator[StreamChunk, None]:
@@ -351,6 +353,7 @@ async def stream_chat_endpoint(
                 )
 
                 # 실제 LangGraph 스트리밍 어댑터 호출 + 완료 시 히스토리 멱등/직렬화 저장
+                nonlocal history_saved
                 accumulated_tokens: list[str] = []
                 async for chunk in stream_agent_response(
                     agent_graph, initial_state, config
@@ -375,6 +378,7 @@ async def stream_chat_endpoint(
                                     turn_id=body.turn_id,
                                     user_id=effective_user_id,
                                 )
+                                history_saved = True
                             except Exception as save_exc:
                                 if is_system_error(save_exc):
                                     raise
@@ -556,6 +560,24 @@ async def stream_chat_endpoint(
                         cleanup_exc,
                         level="warning",
                         include_traceback=True,
+                    )
+
+            if not history_saved and body.session_id and body.session_id.strip():
+                try:
+                    from backend.services.chat_service import get_chat_service
+
+                    chat_svc_for_cleanup = get_chat_service()
+                    await chat_svc_for_cleanup.chat_history_service.cleanup_empty_claimed_session(
+                        body.session_id, effective_user_id
+                    )
+                except Exception as session_cleanup_exc:
+                    if is_system_error(session_cleanup_exc):
+                        raise
+                    log_agent_error(
+                        logger,
+                        f"{_LOG_TAG}[CLEANUP] Failed to clean up empty claimed session.",
+                        session_cleanup_exc,
+                        level="warning",
                     )
 
             total_elapsed = time.monotonic() - request_start
