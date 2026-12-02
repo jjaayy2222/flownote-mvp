@@ -1413,6 +1413,10 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 False,
             )
             await history_svc.verify_session_owner("empty-claimed-session", "user-1")
+            # JSON null preview가 포함된 메타도 빈 세션으로 안전하게 정리되는지 검증
+            meta_obj = json.loads(redis_kv["chat:session:meta:empty-claimed-session"])
+            meta_obj["preview"] = None
+            redis_kv["chat:session:meta:empty-claimed-session"] = json.dumps(meta_obj)
             self.assertIn("chat:session:meta:empty-claimed-session", redis_kv)
             self.assertIs(
                 await history_svc.cleanup_empty_claimed_session(
