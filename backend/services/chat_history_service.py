@@ -208,7 +208,7 @@ local ok, meta = pcall(cjson.decode, meta_raw)
 if not ok or type(meta) ~= "table" then
     return 0
 end
-if meta["user_id"] ~= caller_user_id or meta["preview"] ~= nil then
+if meta["user_id"] ~= caller_user_id or (meta["preview"] ~= nil and meta["preview"] ~= cjson.null) then
     return 0
 end
 
@@ -1116,6 +1116,11 @@ class ChatHistoryService:
                 )
                 if int(cleared_raw) == 1:
                     break
+            else:
+                logger.warning(
+                    "clear_history atomic deletion did not complete after retries.",
+                    extra={"session_id_hash": mask_pii_id(session_id)},
+                )
 
         except (
             redis.exceptions.RedisError,
