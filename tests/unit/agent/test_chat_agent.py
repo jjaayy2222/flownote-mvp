@@ -1108,13 +1108,25 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted([r1, r2]), [False, True])
         self.assertEqual(len(stored_messages), 2)
         self.assertEqual([m.role for m in stored_messages], ["user", "assistant"])
-        self.assertEqual(stored_messages[0].turn_id, stored_messages[1].turn_id)
+        import uuid
+
+        expected_turn_id = str(
+            uuid.uuid5(uuid.NAMESPACE_OID, f"{_TEST_SESSION_ID}:msg-shared-001")
+        )
+        other_turn_id = str(
+            uuid.uuid5(uuid.NAMESPACE_OID, f"{_TEST_SESSION_ID}:msg-other-002")
+        )
+        self.assertEqual(stored_messages[0].turn_id, expected_turn_id)
+        self.assertEqual(stored_messages[1].turn_id, expected_turn_id)
+        self.assertNotEqual(expected_turn_id, other_turn_id)
 
     async def test_chat_history_service_full_history_and_atomic_dedup(self) -> None:
-        """ChatHistoryService의 limit 검증, limit=None 전체 조회, Lua 계약/중복 방지, stale 메타 복구 및 원자적 삭제를 검증."""
+        """ChatHistoryService의 limit 검증, limit=None 전체 조회, 백필 중복방지, ZSET 복구 및 원자적 소유권/삭제를 검증."""
         from backend.services.chat_history_service import (  # type: ignore[import, import-untyped, reportMissingImports]
             _ATOMIC_ADD_MESSAGE_LUA,
+            _ATOMIC_CLAIM_SESSION_OWNER_LUA,
             _ATOMIC_CLEAR_HISTORY_LUA,
+            _ATOMIC_TOUCH_IF_HISTORY_EXISTS_LUA,
             ChatHistoryService,
         )
 
@@ -1122,6 +1134,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         redis_lists: Dict[str, List[str]] = {}
         redis_sets: Dict[str, set[str]] = {}
         redis_kv: Dict[str, str] = {}
+        redis_zsets: Dict[str, Dict[str, float]] = {}
 
         async def _lrange(key: str, start: int, end: int) -> List[str]:
             items = redis_lists.get(key, [])
@@ -1133,12 +1146,31 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 return list(items[start:])
             return list(items[start : end + 1 if end >= 0 else None])
 
+        async def _exists(key: str) -> int:
+            return int(
+                key in redis_lists
+                or key in redis_sets
+                or key in redis_kv
+                or key in redis_zsets
+            )
+
         async def _sismember(key: str, member: str) -> int:
             return 1 if member in redis_sets.get(key, set()) else 0
 
         async def _rpush(key: str, value: str) -> int:
             redis_lists.setdefault(key, []).append(value)
             return len(redis_lists[key])
+
+        async def _get(key: str) -> Optional[str]:
+            return redis_kv.get(key)
+
+        async def _zscore(key: str, member: str) -> Optional[float]:
+            return redis_zsets.get(key, {}).get(member)
+
+        async def _zadd(key: str, mapping: Dict[str, float]) -> int:
+            z = redis_zsets.setdefault(key, {})
+            z.update(mapping)
+            return len(mapping)
 
         async def _eval(script: str, numkeys: int, *args: Any) -> int:
             if script == _ATOMIC_ADD_MESSAGE_LUA:
@@ -1153,74 +1185,128 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     tail_limit_str,
                 ) = args[2:8]
                 tail_limit = int(tail_limit_str)
+                dedup_exists = dedup_key in redis_sets
                 dedup_set = redis_sets.setdefault(dedup_key, set())
                 if message_id and f"msg:{message_id}" in dedup_set:
                     return 0
                 if turn_id and f"turn:{role}:{turn_id}" in dedup_set:
                     return 0
-                for raw in redis_lists.get(hist_key, [])[-tail_limit:]:
+                scan_items = (
+                    redis_lists.get(hist_key, [])[-tail_limit:]
+                    if dedup_exists
+                    else redis_lists.get(hist_key, [])
+                )
+                dup_found = False
+                for raw in scan_items:
                     msg = json.loads(raw)
+                    if not dedup_exists:
+                        if msg.get("message_id"):
+                            dedup_set.add(f"msg:{msg['message_id']}")
+                        if msg.get("turn_id") and msg.get("role"):
+                            dedup_set.add(f"turn:{msg['role']}:{msg['turn_id']}")
                     if (message_id and msg.get("message_id") == message_id) or (
                         turn_id
                         and msg.get("role") == role
                         and msg.get("turn_id") == turn_id
                     ):
-                        if message_id:
-                            dedup_set.add(f"msg:{message_id}")
-                        if turn_id:
-                            dedup_set.add(f"turn:{role}:{turn_id}")
-                        return 0
+                        dup_found = True
+                if dup_found:
+                    if message_id:
+                        dedup_set.add(f"msg:{message_id}")
+                    if turn_id:
+                        dedup_set.add(f"turn:{role}:{turn_id}")
+                    return 0
                 redis_lists.setdefault(hist_key, []).append(payload_json)
                 if message_id:
                     dedup_set.add(f"msg:{message_id}")
                 if turn_id:
                     dedup_set.add(f"turn:{role}:{turn_id}")
                 return 1
+            if script == _ATOMIC_TOUCH_IF_HISTORY_EXISTS_LUA:
+                self.assertEqual(numkeys, 3)
+                hist_key, meta_key, zset_key = args[0], args[1], args[2]
+                meta_json, _ttl_str, sid, score_str, has_uid = args[3:8]
+                if hist_key not in redis_lists:
+                    return 0
+                redis_kv[meta_key] = meta_json
+                if has_uid == "1":
+                    redis_zsets.setdefault(zset_key, {})[sid] = float(score_str)
+                return 1
             if script == _ATOMIC_CLEAR_HISTORY_LUA:
                 self.assertEqual(numkeys, 4)
-                hist_key, dedup_key, meta_key = args[0], args[1], args[2]
+                hist_key, dedup_key, meta_key, explicit_zset_key = args[:4]
+                sid, user_prefix, explicit_uid = args[4:7]
+                meta_raw = redis_kv.get(meta_key)
+                if meta_raw:
+                    meta = json.loads(meta_raw)
+                    if isinstance(meta, dict) and isinstance(meta.get("user_id"), str):
+                        redis_zsets.get(f"{user_prefix}{meta['user_id']}", {}).pop(
+                            sid, None
+                        )
+                if explicit_uid:
+                    redis_zsets.get(explicit_zset_key, {}).pop(sid, None)
                 redis_lists.pop(hist_key, None)
                 redis_sets.pop(dedup_key, None)
                 redis_kv.pop(meta_key, None)
                 return 1
+            if script == _ATOMIC_CLAIM_SESSION_OWNER_LUA:
+                self.assertEqual(numkeys, 2)
+                meta_key, zset_key = args[0], args[1]
+                caller_uid, meta_json, _ttl_str, sid, score_str = args[2:7]
+                if not caller_uid:
+                    return 0
+                existing_raw = redis_kv.get(meta_key)
+                if not existing_raw:
+                    redis_kv[meta_key] = meta_json
+                    redis_zsets.setdefault(zset_key, {})[sid] = float(score_str)
+                    return 1
+                try:
+                    meta = json.loads(existing_raw)
+                except ValueError:
+                    return 0
+                if not isinstance(meta, dict) or not meta.get("user_id"):
+                    return 0
+                return 1 if meta.get("user_id") == caller_uid else 0
             raise AssertionError(f"Unexpected Lua script passed to eval: {script}")
 
         mock_redis = MagicMock()
         mock_redis.lrange = AsyncMock(side_effect=_lrange)
+        mock_redis.exists = AsyncMock(side_effect=_exists)
         mock_redis.sismember = AsyncMock(side_effect=_sismember)
         mock_redis.rpush = AsyncMock(side_effect=_rpush)
+        mock_redis.get = AsyncMock(side_effect=_get)
+        mock_redis.zscore = AsyncMock(side_effect=_zscore)
+        mock_redis.zadd = AsyncMock(side_effect=_zadd)
         mock_redis.expire = AsyncMock(return_value=1)
         mock_redis.eval = AsyncMock(side_effect=_eval)
 
-        self.assertIn("SISMEMBER", _ATOMIC_ADD_MESSAGE_LUA)
-        self.assertIn("LRANGE", _ATOMIC_ADD_MESSAGE_LUA)
-        self.assertNotIn("LRANGE, key, 0, -1", _ATOMIC_ADD_MESSAGE_LUA)
-        self.assertIn("DEL", _ATOMIC_CLEAR_HISTORY_LUA)
-        self.assertIn("ZREM", _ATOMIC_CLEAR_HISTORY_LUA)
-
-        with (
-            patch(
-                "backend.services.chat_history_service.redis_client"
-            ) as mock_redis_client,
-            patch.object(
-                history_svc, "_touch_session", new_callable=AsyncMock
-            ) as mock_touch,
-            patch.object(
-                history_svc, "_get_session_meta", new_callable=AsyncMock
-            ) as mock_get_meta,
-        ):
+        with patch(
+            "backend.services.chat_history_service.redis_client"
+        ) as mock_redis_client:
             mock_redis_client.is_connected.return_value = True
             mock_redis_client.redis = mock_redis
-            mock_get_meta.return_value = {
-                "session_id": _TEST_SESSION_ID,
-                "user_id": "user-1",
-            }
 
+            # 1) 음수/0 limit 차단 검증
             with self.assertRaises(ValueError):
                 await history_svc.get_history(_TEST_SESSION_ID, limit=-1)
             with self.assertRaises(ValueError):
                 await history_svc.get_history(_TEST_SESSION_ID, limit=0)
 
+            # 2) 신규 세션 원자적 소유권 선점 + 타 유저 차단 + malformed fail-closed 검증
+            self.assertIs(
+                await history_svc.verify_session_owner(_TEST_SESSION_ID, "user-1"),
+                True,
+            )
+            self.assertIs(
+                await history_svc.verify_session_owner(_TEST_SESSION_ID, "user-2"),
+                False,
+            )
+            redis_kv["chat:session:meta:bad-meta"] = "{invalid-json"
+            self.assertIs(
+                await history_svc.verify_session_owner("bad-meta", "user-1"), False
+            )
+
+            # 3) 최초 user + assistant 저장 -> True 반환 및 메타/ZSET 생성
             user_added = await history_svc.add_message(
                 _TEST_SESSION_ID,
                 "user",
@@ -1238,21 +1324,33 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 user_id="user-1",
             )
             self.assertIs(added, True)
-            self.assertEqual(mock_touch.await_count, 2)
 
+            # 4) ZSET 항목만 유실된 상태에서 중복 재시도 -> preview는 유지하고 ZSET만 복구
+            redis_zsets.get("chat:user:sessions:user-1", {}).pop(_TEST_SESSION_ID, None)
             dup_added = await history_svc.add_message(
                 _TEST_SESSION_ID,
                 "assistant",
-                "다른 미리보기 텍스트",
+                "덮어쓰면 안 되는 텍스트",
                 message_id="msg-dup-001",
                 turn_id="turn-dup-001",
                 user_id="user-1",
             )
             self.assertIs(dup_added, False)
-            self.assertEqual(mock_touch.await_count, 2)
+            saved_meta = json.loads(redis_kv[f"chat:session:meta:{_TEST_SESSION_ID}"])
+            self.assertEqual(saved_meta["preview"], "중복 방지 답변")
+            self.assertIn(_TEST_SESSION_ID, redis_zsets["chat:user:sessions:user-1"])
 
-            mock_get_meta.return_value = None
-            dup_recovered = await history_svc.add_message(
+            # 5) 20개 초과 메시지 누적 + dedup Set 만료 시에도 오래된 턴 중복 차단 & get_turn_commit_state 백필 검증
+            for i in range(25):
+                await history_svc.add_message(
+                    _TEST_SESSION_ID,
+                    "user",
+                    f"메시지 {i}",
+                    turn_id=f"turn-fill-{i}",
+                    user_id="user-1",
+                )
+            redis_sets.clear()
+            old_retry = await history_svc.add_message(
                 _TEST_SESSION_ID,
                 "assistant",
                 "중복 방지 답변",
@@ -1260,22 +1358,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 turn_id="turn-dup-001",
                 user_id="user-1",
             )
-            self.assertIs(dup_recovered, False)
-            self.assertEqual(mock_touch.await_count, 3)
-
-            await history_svc.add_message(
-                _TEST_SESSION_ID, "user", "식별자 없는 메시지"
-            )
-            expire_keys = [c.args[0] for c in mock_redis.expire.await_args_list]
-            self.assertIn(f"chat:history:dedup:{_TEST_SESSION_ID}", expire_keys)
-
-            u_saved, a_saved = await history_svc.get_turn_commit_state(
-                _TEST_SESSION_ID,
-                turn_id="turn-dup-001",
-                message_id="msg-dup-001",
-            )
-            self.assertIs(u_saved, True)
-            self.assertIs(a_saved, True)
+            self.assertIs(old_retry, False)
             redis_sets.clear()
             u_fb, a_fb = await history_svc.get_turn_commit_state(
                 _TEST_SESSION_ID,
@@ -1285,14 +1368,20 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             self.assertIs(u_fb, True)
             self.assertIs(a_fb, True)
 
+            # 6) limit=None 전체 조회 반환 결과 검증
             full_history = await history_svc.get_history(_TEST_SESSION_ID, limit=None)
-            self.assertEqual(len(full_history), 3)
+            self.assertEqual(len(full_history), 27)
             self.assertEqual(full_history[0].content, "첫 질의")
             self.assertEqual(full_history[1].content, "중복 방지 답변")
 
-            await history_svc.clear_history(_TEST_SESSION_ID, user_id="user-1")
+            # 7) clear_history 시 히스토리/dedup/메타/ZSET 모두 원자적 삭제 검증
+            await history_svc.clear_history(_TEST_SESSION_ID)
             self.assertNotIn(f"chat:history:{_TEST_SESSION_ID}", redis_lists)
             self.assertNotIn(f"chat:history:dedup:{_TEST_SESSION_ID}", redis_sets)
+            self.assertNotIn(f"chat:session:meta:{_TEST_SESSION_ID}", redis_kv)
+            self.assertNotIn(
+                _TEST_SESSION_ID, redis_zsets.get("chat:user:sessions:user-1", {})
+            )
 
     async def test_chat_stream_endpoint_saves_history_on_done(self) -> None:
         """활성 /api/chat/stream 엔드포인트의 DoneChunk 저장, 소유권 검증(403), 빈 응답 스킵, 저장 실패 ErrorChunk를 검증."""
@@ -1311,12 +1400,16 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             turn_id="turn-stream-001",
         )
         request = MagicMock(spec=Request)
+        request.headers = {}
         request.is_disconnected = AsyncMock(return_value=False)
+
+        async def _verify_owner(sid: str, uid: str) -> bool:
+            return sid == _TEST_SESSION_ID and uid == "test-user"
 
         mock_chat_service = MagicMock()
         mock_chat_service.chat_history_service = MagicMock()
         mock_chat_service.chat_history_service.verify_session_owner = AsyncMock(
-            return_value=True
+            side_effect=_verify_owner
         )
         mock_chat_service.build_agent_state_and_graph = AsyncMock(
             return_value=({}, MagicMock())
@@ -1351,6 +1444,9 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             events = [ev async for ev in response.body_iterator]
 
         self.assertTrue(len(events) >= 3)
+        mock_chat_service.chat_history_service.verify_session_owner.assert_awaited_with(
+            _TEST_SESSION_ID, "test-user"
+        )
         mock_chat_service._save_chat_history.assert_awaited_once_with(
             session_id=_TEST_SESSION_ID,
             query="라이브 스트림 질의",
@@ -1360,10 +1456,8 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             user_id="test-user",
         )
 
-        # 타인의 session_id 요청 시 403 차단 검증
-        mock_chat_service.chat_history_service.verify_session_owner = AsyncMock(
-            return_value=False
-        )
+        # 타인의 session_id 요청 시 403 차단 검증 (인자 전달 포함)
+        other_user_body = body.model_copy(update={"user_id": "other-user"})
         with (
             patch(
                 "backend.services.chat_service.get_chat_service",
@@ -1373,10 +1467,13 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         ):
             await stream_chat_endpoint(
                 request=request,
-                body=body,
+                body=other_user_body,
                 current_sse_count=1,
             )
         self.assertEqual(ctx.exception.status_code, 403)
+        mock_chat_service.chat_history_service.verify_session_owner.assert_awaited_with(
+            _TEST_SESSION_ID, "other-user"
+        )
 
         # 저장 실패 시 DoneChunk 대신 HISTORY_SAVE_FAILED ErrorChunk 발행 검증
         mock_chat_service.chat_history_service.verify_session_owner = AsyncMock(
@@ -1410,6 +1507,9 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         assert isinstance(last_err_event, dict)
         self.assertEqual(last_err_event["event"], "error")
         self.assertIn("HISTORY_SAVE_FAILED", str(last_err_event["data"]))
+        self.assertFalse(
+            any(isinstance(ev, dict) and ev.get("event") == "done" for ev in err_events)
+        )
 
         # 빈 응답(DoneChunk만 발행) 시 _save_chat_history 건너뜀 검증
         async def _empty_stream(*_args: Any, **_kwargs: Any):
