@@ -1256,6 +1256,8 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 return 1
             if script == _ATOMIC_CLEANUP_EMPTY_SESSION_LUA:
                 self.assertEqual(numkeys, 3)
+                self.assertIn("cjson.null", script)
+                self.assertIn('meta["ephemeral_claim"] ~= true', script)
                 hist_key, meta_key, zset_key = args[:3]
                 sid, caller_uid = args[3:5]
                 if hist_key in redis_lists:
@@ -1263,8 +1265,23 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 meta_raw = redis_kv.get(meta_key)
                 if not meta_raw:
                     return 0
-                meta = json.loads(meta_raw)
-                if meta.get("user_id") != caller_uid or meta.get("preview") is not None:
+                cjson_null = object()
+                meta = json.loads(
+                    meta_raw,
+                    parse_constant=None,
+                )
+                # JSON "preview": null을 Python None이 아닌 cjson.null 센티널로 구분
+                has_preview_key = "preview" in meta
+                preview_val = (
+                    cjson_null
+                    if (has_preview_key and meta["preview"] is None)
+                    else meta.get("preview")
+                )
+                if (
+                    meta.get("user_id") != caller_uid
+                    or meta.get("ephemeral_claim") is not True
+                    or (preview_val is not None and preview_val is not cjson_null)
+                ):
                     return 0
                 redis_kv.pop(meta_key, None)
                 redis_zsets.get(zset_key, {}).pop(sid, None)
@@ -1405,7 +1422,28 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             self.assertIs(a_cached, True)
             mock_redis.lrange.assert_not_awaited()
 
-            # 5-1) 빈 선점 세션 정리 검증 (히스토리 있는 세션은 유지, 빈 세션만 삭제)
+            # 5-1) 등록된 세션(ephemeral_claim 없음, preview=None)은 보호되고 선점 빈 세션만 정리되는지 검증
+            redis_kv["chat:session:meta:registered-null-preview"] = json.dumps(
+                {
+                    "session_id": "registered-null-preview",
+                    "user_id": "user-1",
+                    "preview": None,
+                }
+            )
+            redis_zsets.setdefault("chat:user:sessions:user-1", {})[
+                "registered-null-preview"
+            ] = 1.0
+            self.assertIs(
+                await history_svc.cleanup_empty_claimed_session(
+                    "registered-null-preview", "user-1"
+                ),
+                False,
+            )
+            self.assertIn("chat:session:meta:registered-null-preview", redis_kv)
+            self.assertIn(
+                "registered-null-preview", redis_zsets["chat:user:sessions:user-1"]
+            )
+
             self.assertIs(
                 await history_svc.cleanup_empty_claimed_session(
                     _TEST_SESSION_ID, "user-1"
@@ -1444,6 +1482,11 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(
                 _TEST_SESSION_ID, redis_zsets.get("chat:user:sessions:user-1", {})
             )
+
+            # 8) clear_history 3회 재시도 모두 실패(0) 시 예외 전파 검증
+            mock_redis.eval = AsyncMock(return_value=0)
+            with self.assertRaises(RuntimeError):
+                await history_svc.clear_history("contended-session")
 
     async def test_chat_stream_endpoint_saves_history_on_done(self) -> None:
         """활성 /api/chat/stream 엔드포인트의 DoneChunk 저장, 소유권 검증(403), 빈 응답 스킵, 저장 실패 ErrorChunk를 검증."""

@@ -208,7 +208,7 @@ local ok, meta = pcall(cjson.decode, meta_raw)
 if not ok or type(meta) ~= "table" then
     return 0
 end
-if meta["user_id"] ~= caller_user_id or (meta["preview"] ~= nil and meta["preview"] ~= cjson.null) then
+if meta["user_id"] ~= caller_user_id or meta["ephemeral_claim"] ~= true or (meta["preview"] ~= nil and meta["preview"] ~= cjson.null) then
     return 0
 end
 
@@ -514,6 +514,7 @@ class ChatHistoryService:
             meta = await self._get_session_meta(session_id) or {}
 
         effective_user_id = user_id or meta.get("user_id")
+        meta.pop("ephemeral_claim", None)
         meta.setdefault("session_id", session_id)
         meta.setdefault("created_at", now_iso)
         meta["last_active_at"] = now_iso
@@ -1030,6 +1031,7 @@ class ChatHistoryService:
             "user_id": user_id,
             "created_at": now_iso,
             "last_active_at": now_iso,
+            "ephemeral_claim": True,
         }
         claimed_raw = await self._redis.eval(
             _ATOMIC_CLAIM_SESSION_OWNER_LUA,
@@ -1117,9 +1119,12 @@ class ChatHistoryService:
                 if int(cleared_raw) == 1:
                     break
             else:
-                logger.warning(
-                    "clear_history atomic deletion did not complete after retries.",
+                logger.error(
+                    "clear_history atomic deletion failed after retries.",
                     extra={"session_id_hash": mask_pii_id(session_id)},
+                )
+                raise RuntimeError(
+                    "Failed to clear chat history atomically after retries."
                 )
 
         except (
