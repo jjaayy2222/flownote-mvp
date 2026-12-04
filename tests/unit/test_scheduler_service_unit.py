@@ -592,6 +592,7 @@ async def test_save_chat_history_idempotency_retry():
 
     # 1회차 호출 시: 히스토리가 비어있음
     mock_history_service.get_turn_commit_state = AsyncMock(return_value=(False, False))
+    mock_history_service.clear_ephemeral_claim = AsyncMock()
     mock_history_service.get_history = AsyncMock(return_value=[])
 
     chat_service = ChatService(
@@ -656,6 +657,7 @@ async def test_process_stream_events_no_partial_commit_on_error():
     mock_history_service = MagicMock()
     mock_history_service.add_message = AsyncMock()
     mock_history_service.get_turn_commit_state = AsyncMock(return_value=(False, False))
+    mock_history_service.clear_ephemeral_claim = AsyncMock()
     mock_history_service.get_history = AsyncMock(return_value=[])
 
     chat_service = ChatService(
@@ -728,6 +730,7 @@ async def test_process_stream_events_no_partial_commit_on_error():
     mock_agent_graph2 = MagicMock()
     mock_agent_graph2.astream_events = MagicMock(return_value=_success_graph())
     mock_history_service.get_turn_commit_state = AsyncMock(return_value=(False, False))
+    mock_history_service.clear_ephemeral_claim = AsyncMock()
     mock_history_service.get_history = AsyncMock(return_value=[])
 
     collected_events2 = []

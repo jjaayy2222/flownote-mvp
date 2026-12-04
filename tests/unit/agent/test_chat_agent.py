@@ -353,6 +353,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
 
         mock_history_service = MagicMock()
         mock_history_service.add_message = AsyncMock(return_value=True)
+        mock_history_service.clear_ephemeral_claim = AsyncMock()
         history_items = list(existing_history or [])
         mock_history_service.get_history = AsyncMock(return_value=history_items)
 
@@ -1165,6 +1166,10 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         async def _get(key: str) -> Optional[str]:
             return redis_kv.get(key)
 
+        async def _set(key: str, value: str) -> bool:
+            redis_kv[key] = value
+            return True
+
         async def _zscore(key: str, member: str) -> Optional[float]:
             return redis_zsets.get(key, {}).get(member)
 
@@ -1319,6 +1324,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         mock_redis.sadd = AsyncMock(side_effect=_sadd)
         mock_redis.rpush = AsyncMock(side_effect=_rpush)
         mock_redis.get = AsyncMock(side_effect=_get)
+        mock_redis.set = AsyncMock(side_effect=_set)
         mock_redis.zscore = AsyncMock(side_effect=_zscore)
         mock_redis.zadd = AsyncMock(side_effect=_zadd)
         mock_redis.expire = AsyncMock(return_value=1)
@@ -1468,6 +1474,26 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 redis_zsets.get("chat:user:sessions:user-1", {}),
             )
 
+            # 5-2) 선점된 세션을 rename_session으로 이름 변경 시 ephemeral_claim이 제거되어 정리 대상에서 보호되는지 검증
+            await history_svc.verify_session_owner("renamed-claimed-session", "user-1")
+            self.assertIs(
+                await history_svc.rename_session(
+                    "renamed-claimed-session", "내 중요 대화"
+                ),
+                True,
+            )
+            renamed_meta = json.loads(
+                redis_kv["chat:session:meta:renamed-claimed-session"]
+            )
+            self.assertNotIn("ephemeral_claim", renamed_meta)
+            self.assertIs(
+                await history_svc.cleanup_empty_claimed_session(
+                    "renamed-claimed-session", "user-1"
+                ),
+                False,
+            )
+            self.assertIn("chat:session:meta:renamed-claimed-session", redis_kv)
+
             # 6) limit=None 전체 조회 반환 결과 검증
             full_history = await history_svc.get_history(_TEST_SESSION_ID, limit=None)
             self.assertEqual(len(full_history), 27)
@@ -1483,10 +1509,11 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 _TEST_SESSION_ID, redis_zsets.get("chat:user:sessions:user-1", {})
             )
 
-            # 8) clear_history 3회 재시도 모두 실패(0) 시 예외 전파 검증
+            # 8) clear_history 3회 재시도 모두 실패(0) 시 eval 3회 호출 및 예외 전파 검증
             mock_redis.eval = AsyncMock(return_value=0)
             with self.assertRaises(RuntimeError):
                 await history_svc.clear_history("contended-session")
+            self.assertEqual(mock_redis.eval.await_count, 3)
 
     async def test_chat_stream_endpoint_saves_history_on_done(self) -> None:
         """활성 /api/chat/stream 엔드포인트의 DoneChunk 저장, 소유권 검증(403), 빈 응답 스킵, 저장 실패 ErrorChunk를 검증."""

@@ -713,6 +713,7 @@ class ChatHistoryService:
             if meta is None:
                 return False
             meta["name"] = name
+            meta.pop("ephemeral_claim", None)
             await self._save_session_meta(session_id, meta)
             return True
 
@@ -1069,6 +1070,15 @@ class ChatHistoryService:
         )
         return bool(int(cleaned_raw))
 
+    async def clear_ephemeral_claim(self, session_id: str) -> None:
+        """이미 커밋된 세션 메타에 임시 선점 마커(ephemeral_claim)가 남아 있으면 제거합니다."""
+        if not session_id or not session_id.strip():
+            return
+        await self._ensure_connected("clear_ephemeral_claim")
+        meta = await self._get_session_meta(session_id)
+        if meta and meta.pop("ephemeral_claim", None):
+            await self._save_session_meta(session_id, meta)
+
     async def clear_history(
         self, session_id: str, user_id: Optional[str] = None
     ) -> None:
@@ -1079,6 +1089,7 @@ class ChatHistoryService:
         Raises:
             ValueError: session_id 누락.
             RedisUnavailableError: Redis 연결 불가.
+            RuntimeError: 동시 갱신 경합으로 3회 재시도 후에도 원자적 삭제 실패.
         """
         if not session_id or not session_id.strip():
             raise ValueError("session_id is required to clear history.")
