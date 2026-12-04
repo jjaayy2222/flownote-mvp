@@ -217,6 +217,41 @@ redis.call("ZREM", user_sessions_key, session_id)
 return 1
 """
 
+# 세션 메타데이터를 현재 Redis 값 기준으로 원자적으로 갱신(이름 변경/ephemeral_claim 제거)하는 Lua 스크립트
+# 키가 이미 삭제된 경우에는 재생성하지 않으며, KEEPTTL 또는 EX로 TTL 유실/불일치를 차단한다.
+_ATOMIC_UPDATE_SESSION_META_LUA = """
+local meta_key = KEYS[1]
+local new_name = ARGV[1]
+local clear_ephemeral = ARGV[2]
+local preserve_ttl = ARGV[3]
+local ttl = tonumber(ARGV[4])
+
+local raw = redis.call("GET", meta_key)
+if not raw then
+    return 0
+end
+
+local ok, meta = pcall(cjson.decode, raw)
+if not ok or type(meta) ~= "table" then
+    return 0
+end
+
+if new_name ~= "" then
+    meta["name"] = new_name
+end
+if clear_ephemeral == "1" then
+    meta["ephemeral_claim"] = nil
+end
+
+local encoded = cjson.encode(meta)
+if preserve_ttl == "1" then
+    redis.call("SET", meta_key, encoded, "KEEPTTL")
+else
+    redis.call("SET", meta_key, encoded, "EX", ttl)
+end
+return 1
+"""
+
 # 신규 세션 소유권을 원자적으로 선점하고, 기존 세션은 fail-closed로 소유자 일치 여부만 허용하는 Lua 스크립트
 _ATOMIC_CLAIM_SESSION_OWNER_LUA = """
 local meta_key = KEYS[1]
@@ -488,10 +523,13 @@ class ChatHistoryService:
         )
 
     async def _save_session_meta(self, session_id: str, meta: Dict[str, Any]) -> None:
-        """메타데이터 dict를 Redis에 저장하고 TTL을 갱신한다."""
+        """메타데이터 dict를 Redis에 TTL과 함께 원자적으로 저장한다."""
         key = self._session_meta_key(session_id)
-        await self._redis.set(key, json.dumps(meta, ensure_ascii=False))
-        await self._redis.expire(key, self.ttl)
+        await self._redis.set(
+            key,
+            json.dumps(meta, ensure_ascii=False),
+            ex=self.ttl,
+        )
 
     async def _build_session_meta(
         self,
@@ -709,13 +747,16 @@ class ChatHistoryService:
         try:
             await self._ensure_connected("rename_session")
 
-            meta = await self._get_session_meta(session_id)
-            if meta is None:
-                return False
-            meta["name"] = name
-            meta.pop("ephemeral_claim", None)
-            await self._save_session_meta(session_id, meta)
-            return True
+            updated_raw = await self._redis.eval(
+                _ATOMIC_UPDATE_SESSION_META_LUA,
+                1,
+                self._session_meta_key(session_id),
+                name,
+                "1",
+                "1",
+                str(self.ttl),
+            )
+            return bool(int(updated_raw))
 
         except (
             redis.exceptions.RedisError,
@@ -1071,13 +1112,19 @@ class ChatHistoryService:
         return bool(int(cleaned_raw))
 
     async def clear_ephemeral_claim(self, session_id: str) -> None:
-        """이미 커밋된 세션 메타에 임시 선점 마커(ephemeral_claim)가 남아 있으면 제거합니다."""
+        """이미 커밋된 세션 메타에 임시 선점 마커(ephemeral_claim)가 남아 있으면 기존 TTL을 유지한 채 원자적으로 제거합니다."""
         if not session_id or not session_id.strip():
             return
         await self._ensure_connected("clear_ephemeral_claim")
-        meta = await self._get_session_meta(session_id)
-        if meta and meta.pop("ephemeral_claim", None):
-            await self._save_session_meta(session_id, meta)
+        await self._redis.eval(
+            _ATOMIC_UPDATE_SESSION_META_LUA,
+            1,
+            self._session_meta_key(session_id),
+            "",
+            "1",
+            "1",
+            str(self.ttl),
+        )
 
     async def clear_history(
         self, session_id: str, user_id: Optional[str] = None
