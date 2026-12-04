@@ -583,6 +583,7 @@ Standalone Question:"""
                 effective_message_id,
             )
             if assistant_saved:
+                await self.chat_history_service.clear_ephemeral_claim(session_id)
                 logger.info(
                     "[IDEMPOTENCY] Chat turn already committed for session %s (turn_id=%s), skipping duplicate save.",
                     mask_pii_id(session_id),
