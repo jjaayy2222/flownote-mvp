@@ -1129,6 +1129,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             _ATOMIC_CLEANUP_EMPTY_SESSION_LUA,
             _ATOMIC_CLEAR_HISTORY_LUA,
             _ATOMIC_TOUCH_IF_HISTORY_EXISTS_LUA,
+            _ATOMIC_UPDATE_SESSION_META_LUA,
             ChatHistoryService,
         )
 
@@ -1290,6 +1291,21 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     return 0
                 redis_kv.pop(meta_key, None)
                 redis_zsets.get(zset_key, {}).pop(sid, None)
+                return 1
+            if script == _ATOMIC_UPDATE_SESSION_META_LUA:
+                self.assertEqual(numkeys, 1)
+                self.assertIn("KEEPTTL", script)
+                meta_key = args[0]
+                new_name, clear_ephemeral, _preserve_ttl, _ttl_str = args[1:5]
+                raw = redis_kv.get(meta_key)
+                if not raw:
+                    return 0
+                meta = json.loads(raw)
+                if new_name:
+                    meta["name"] = new_name
+                if clear_ephemeral == "1":
+                    meta.pop("ephemeral_claim", None)
+                redis_kv[meta_key] = json.dumps(meta, ensure_ascii=False)
                 return 1
             if script == _ATOMIC_CLAIM_SESSION_OWNER_LUA:
                 self.assertEqual(numkeys, 2)
@@ -1493,6 +1509,35 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 False,
             )
             self.assertIn("chat:session:meta:renamed-claimed-session", redis_kv)
+
+            # 5-3) 이미 삭제된 세션에 대한 rename/clear_ephemeral_claim은 재생성하지 않고 안전히 무효(0/False) 처리
+            self.assertIs(
+                await history_svc.rename_session("deleted-session", "새 이름"),
+                False,
+            )
+            self.assertNotIn("chat:session:meta:deleted-session", redis_kv)
+            await history_svc.clear_ephemeral_claim("deleted-session")
+            self.assertNotIn("chat:session:meta:deleted-session", redis_kv)
+
+            # 5-4) _save_chat_history 조기 반환 시 clear_ephemeral_claim 장애가 멱등성 성공(False)을 깨뜨리지 않음
+            svc_best_effort, hist_best_effort = self._build_test_chat_service()
+            hist_best_effort.get_turn_commit_state = AsyncMock(
+                return_value=(True, True)
+            )
+            hist_best_effort.clear_ephemeral_claim = AsyncMock(
+                side_effect=RuntimeError("redis temporary failure")
+            )
+            res_best_effort = await svc_best_effort._save_chat_history(
+                session_id=_TEST_SESSION_ID,
+                query="중복 질의",
+                full_content="중복 응답",
+                message_id="msg-best-effort",
+                turn_id="turn-best-effort",
+            )
+            self.assertIs(res_best_effort, False)
+            hist_best_effort.clear_ephemeral_claim.assert_awaited_once_with(
+                _TEST_SESSION_ID
+            )
 
             # 6) limit=None 전체 조회 반환 결과 검증
             full_history = await history_svc.get_history(_TEST_SESSION_ID, limit=None)

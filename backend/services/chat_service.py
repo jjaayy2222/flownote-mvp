@@ -583,7 +583,16 @@ Standalone Question:"""
                 effective_message_id,
             )
             if assistant_saved:
-                await self.chat_history_service.clear_ephemeral_claim(session_id)
+                try:
+                    await self.chat_history_service.clear_ephemeral_claim(session_id)
+                except Exception as cleanup_exc:
+                    if is_system_error(cleanup_exc):
+                        raise
+                    logger.warning(
+                        "[IDEMPOTENCY] Best-effort ephemeral_claim cleanup failed for session %s (%s)",
+                        mask_pii_id(session_id),
+                        type(cleanup_exc).__name__,
+                    )
                 logger.info(
                     "[IDEMPOTENCY] Chat turn already committed for session %s (turn_id=%s), skipping duplicate save.",
                     mask_pii_id(session_id),
