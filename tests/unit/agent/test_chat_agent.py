@@ -1128,7 +1128,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             _ATOMIC_CLAIM_SESSION_OWNER_LUA,
             _ATOMIC_CLEANUP_EMPTY_SESSION_LUA,
             _ATOMIC_CLEAR_HISTORY_LUA,
-            _ATOMIC_TOUCH_IF_HISTORY_EXISTS_LUA,
+            _ATOMIC_TOUCH_SESSION_LUA,
             _ATOMIC_UPDATE_SESSION_META_LUA,
             ChatHistoryService,
         )
@@ -1137,6 +1137,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         redis_lists: Dict[str, List[str]] = {}
         redis_sets: Dict[str, set[str]] = {}
         redis_kv: Dict[str, str] = {}
+        redis_ttls: Dict[str, Optional[int]] = {}
         redis_zsets: Dict[str, Dict[str, float]] = {}
 
         async def _lrange(key: str, start: int, end: int) -> List[str]:
@@ -1229,14 +1230,48 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 if turn_id:
                     dedup_set.add(f"turn:{role}:{turn_id}")
                 return 1
-            if script == _ATOMIC_TOUCH_IF_HISTORY_EXISTS_LUA:
+            if script == _ATOMIC_TOUCH_SESSION_LUA:
                 self.assertEqual(numkeys, 3)
-                hist_key, meta_key, zset_key = args[0], args[1], args[2]
-                meta_json, _ttl_str, sid, score_str, has_uid = args[3:8]
-                if hist_key not in redis_lists:
+                hist_key, meta_key, zset_key = args[:3]
+                (
+                    req_hist,
+                    sid,
+                    uid,
+                    now_iso,
+                    preview_str,
+                    has_preview,
+                    ttl_str,
+                    score_str,
+                    force_name,
+                    has_force_name,
+                ) = args[3:13]
+                if req_hist == "1" and hist_key not in redis_lists:
                     return 0
-                redis_kv[meta_key] = meta_json
-                if has_uid == "1":
+                meta: Dict[str, Any] = {}
+                existing_raw = redis_kv.get(meta_key)
+                if existing_raw:
+                    try:
+                        decoded = json.loads(existing_raw)
+                        if isinstance(decoded, dict):
+                            meta = decoded
+                    except ValueError:
+                        pass
+                meta.pop("ephemeral_claim", None)
+                meta.setdefault("session_id", sid)
+                meta.setdefault("created_at", now_iso)
+                meta["last_active_at"] = now_iso
+                if has_preview == "1":
+                    meta["preview"] = preview_str
+                if has_force_name == "1":
+                    meta["name"] = force_name
+                eff_uid = uid or (
+                    meta.get("user_id") if isinstance(meta.get("user_id"), str) else ""
+                )
+                if eff_uid:
+                    meta["user_id"] = eff_uid
+                redis_kv[meta_key] = json.dumps(meta, ensure_ascii=False)
+                redis_ttls[meta_key] = int(ttl_str)
+                if eff_uid:
                     redis_zsets.setdefault(zset_key, {})[sid] = float(score_str)
                 return 1
             if script == _ATOMIC_CLEAR_HISTORY_LUA:
@@ -1295,27 +1330,36 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             if script == _ATOMIC_UPDATE_SESSION_META_LUA:
                 self.assertEqual(numkeys, 1)
                 self.assertIn("KEEPTTL", script)
+                self.assertIn('string.match(raw, "^%s*{")', script)
                 meta_key = args[0]
-                new_name, clear_ephemeral, _preserve_ttl, _ttl_str = args[1:5]
+                new_name, clear_ephemeral, preserve_ttl, ttl_str = args[1:5]
                 raw = redis_kv.get(meta_key)
                 if not raw:
                     return 0
                 meta = json.loads(raw)
+                if not isinstance(meta, dict):
+                    return 0
                 if new_name:
                     meta["name"] = new_name
                 if clear_ephemeral == "1":
                     meta.pop("ephemeral_claim", None)
                 redis_kv[meta_key] = json.dumps(meta, ensure_ascii=False)
+                existing_ttl = redis_ttls.get(meta_key)
+                if preserve_ttl == "1" and existing_ttl and existing_ttl > 0:
+                    redis_ttls[meta_key] = existing_ttl
+                else:
+                    redis_ttls[meta_key] = int(ttl_str)
                 return 1
             if script == _ATOMIC_CLAIM_SESSION_OWNER_LUA:
                 self.assertEqual(numkeys, 2)
                 meta_key, zset_key = args[0], args[1]
-                caller_uid, meta_json, _ttl_str, sid, score_str = args[2:7]
+                caller_uid, meta_json, ttl_str, sid, score_str = args[2:7]
                 if not caller_uid:
                     return 0
                 existing_raw = redis_kv.get(meta_key)
                 if not existing_raw:
                     redis_kv[meta_key] = meta_json
+                    redis_ttls[meta_key] = int(ttl_str)
                     redis_zsets.setdefault(zset_key, {})[sid] = float(score_str)
                     return 1
                 try:
@@ -1510,7 +1554,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIn("chat:session:meta:renamed-claimed-session", redis_kv)
 
-            # 5-3) 이미 삭제된 세션에 대한 rename/clear_ephemeral_claim은 재생성하지 않고 안전히 무효(0/False) 처리
+            # 5-3) 이미 삭제된 세션·배열 메타데이터 거부, 기존 TTL 보존/미설정 TTL 복구, 동시 rename 보존 병합 검증
             self.assertIs(
                 await history_svc.rename_session("deleted-session", "새 이름"),
                 False,
@@ -1518,6 +1562,55 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("chat:session:meta:deleted-session", redis_kv)
             await history_svc.clear_ephemeral_claim("deleted-session")
             self.assertNotIn("chat:session:meta:deleted-session", redis_kv)
+
+            # 배열 형태 JSON 메타는 거부되어야 함
+            redis_kv["chat:session:meta:array-session"] = '["not", "an", "object"]'
+            self.assertIs(
+                await history_svc.rename_session("array-session", "거부 대상"),
+                False,
+            )
+            self.assertIs(
+                await history_svc.verify_session_owner("array-session", "user-1"),
+                False,
+            )
+
+            # 기존 TTL(500s) 보존 및 TTL 없는 키(-1/None)에 세션 TTL 부여 검증
+            redis_kv["chat:session:meta:ttl-keep-session"] = json.dumps(
+                {
+                    "session_id": "ttl-keep-session",
+                    "user_id": "user-1",
+                    "ephemeral_claim": True,
+                }
+            )
+            redis_ttls["chat:session:meta:ttl-keep-session"] = 500
+            await history_svc.clear_ephemeral_claim("ttl-keep-session")
+            self.assertEqual(redis_ttls["chat:session:meta:ttl-keep-session"], 500)
+
+            redis_kv["chat:session:meta:ttl-missing-session"] = json.dumps(
+                {
+                    "session_id": "ttl-missing-session",
+                    "user_id": "user-1",
+                    "ephemeral_claim": True,
+                }
+            )
+            redis_ttls["chat:session:meta:ttl-missing-session"] = None
+            await history_svc.clear_ephemeral_claim("ttl-missing-session")
+            self.assertEqual(
+                redis_ttls["chat:session:meta:ttl-missing-session"], history_svc.ttl
+            )
+
+            # _touch_session이 동시 rename_session된 name 필드를 덮어쓰지 않고 병합 보존하는지 검증
+            await history_svc.rename_session(_TEST_SESSION_ID, "유저가 지정한 제목")
+            await history_svc.add_message(
+                _TEST_SESSION_ID,
+                "assistant",
+                "새 응답으로 preview만 갱신",
+                turn_id="turn-merge-001",
+                user_id="user-1",
+            )
+            merged_meta = json.loads(redis_kv[f"chat:session:meta:{_TEST_SESSION_ID}"])
+            self.assertEqual(merged_meta["name"], "유저가 지정한 제목")
+            self.assertEqual(merged_meta["preview"], "새 응답으로 preview만 갱신")
 
             # 5-4) _save_chat_history 조기 반환 시 clear_ephemeral_claim 장애가 멱등성 성공(False)을 깨뜨리지 않음
             svc_best_effort, hist_best_effort = self._build_test_chat_service()
@@ -1541,7 +1634,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
 
             # 6) limit=None 전체 조회 반환 결과 검증
             full_history = await history_svc.get_history(_TEST_SESSION_ID, limit=None)
-            self.assertEqual(len(full_history), 27)
+            self.assertEqual(len(full_history), 28)
             self.assertEqual(full_history[0].content, "첫 질의")
             self.assertEqual(full_history[1].content, "중복 방지 답변")
 

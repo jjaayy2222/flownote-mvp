@@ -130,24 +130,61 @@ end
 return 1
 """
 
-# 히스토리가 아직 존재할 때만 세션 메타 및 ZSET을 원자적으로 갱신해 clear_history 후 빈 세션 부활 방지
-_ATOMIC_TOUCH_IF_HISTORY_EXISTS_LUA = """
+# 세션 메타와 ZSET을 현재 Redis 값과 원자적으로 병합 갱신하는 Lua 스크립트
+# 동시 rename_session의 name 필드를 보존하며, require_history_exists=1이면 clear_history 이후 빈 세션 부활을 차단한다.
+_ATOMIC_TOUCH_SESSION_LUA = """
 local history_key = KEYS[1]
 local meta_key = KEYS[2]
 local user_sessions_key = KEYS[3]
-local meta_json = ARGV[1]
-local ttl = tonumber(ARGV[2])
-local session_id = ARGV[3]
-local score = tonumber(ARGV[4])
-local has_user_id = ARGV[5]
+local require_history_exists = ARGV[1]
+local session_id = ARGV[2]
+local user_id = ARGV[3]
+local now_iso = ARGV[4]
+local new_preview = ARGV[5]
+local has_preview = ARGV[6]
+local ttl = tonumber(ARGV[7])
+local score = tonumber(ARGV[8])
+local force_name = ARGV[9]
+local has_force_name = ARGV[10]
 
-if redis.call("EXISTS", history_key) == 0 then
+if require_history_exists == "1" and redis.call("EXISTS", history_key) == 0 then
     return 0
 end
 
-redis.call("SET", meta_key, meta_json)
-redis.call("EXPIRE", meta_key, ttl)
-if has_user_id == "1" then
+local meta = {}
+local existing_raw = redis.call("GET", meta_key)
+if existing_raw and string.match(existing_raw, "^%s*{") ~= nil then
+    local ok, decoded = pcall(cjson.decode, existing_raw)
+    if ok and type(decoded) == "table" and decoded[1] == nil then
+        meta = decoded
+    end
+end
+
+meta["ephemeral_claim"] = nil
+if not meta["session_id"] then
+    meta["session_id"] = session_id
+end
+if not meta["created_at"] then
+    meta["created_at"] = now_iso
+end
+meta["last_active_at"] = now_iso
+if has_preview == "1" then
+    meta["preview"] = new_preview
+end
+if has_force_name == "1" then
+    meta["name"] = force_name
+end
+
+local effective_user_id = user_id
+if effective_user_id == "" and type(meta["user_id"]) == "string" then
+    effective_user_id = meta["user_id"]
+end
+if effective_user_id ~= "" then
+    meta["user_id"] = effective_user_id
+end
+
+redis.call("SET", meta_key, cjson.encode(meta), "EX", ttl)
+if effective_user_id ~= "" then
     redis.call("ZADD", user_sessions_key, score, session_id)
     redis.call("EXPIRE", user_sessions_key, ttl)
 end
@@ -166,9 +203,9 @@ local explicit_user_id = ARGV[2]
 local expected_meta_user_id = ARGV[3]
 
 local meta_raw = redis.call("GET", meta_key)
-if meta_raw then
+if meta_raw and string.match(meta_raw, "^%s*{") ~= nil then
     local ok, meta = pcall(cjson.decode, meta_raw)
-    if ok and type(meta) == "table" and type(meta["user_id"]) == "string" and meta["user_id"] ~= "" then
+    if ok and type(meta) == "table" and meta[1] == nil and type(meta["user_id"]) == "string" and meta["user_id"] ~= "" then
         local latest_owner = meta["user_id"]
         if latest_owner ~= expected_meta_user_id and latest_owner ~= explicit_user_id then
             -- 극히 드문 동시 소유자 변경 경합: 호출자가 최신 owner의 KEYS[5]로 재시도하도록 중단
@@ -200,12 +237,12 @@ if redis.call("EXISTS", history_key) == 1 then
 end
 
 local meta_raw = redis.call("GET", meta_key)
-if not meta_raw then
+if not meta_raw or string.match(meta_raw, "^%s*{") == nil then
     return 0
 end
 
 local ok, meta = pcall(cjson.decode, meta_raw)
-if not ok or type(meta) ~= "table" then
+if not ok or type(meta) ~= "table" or meta[1] ~= nil then
     return 0
 end
 if meta["user_id"] ~= caller_user_id or meta["ephemeral_claim"] ~= true or (meta["preview"] ~= nil and meta["preview"] ~= cjson.null) then
@@ -227,12 +264,12 @@ local preserve_ttl = ARGV[3]
 local ttl = tonumber(ARGV[4])
 
 local raw = redis.call("GET", meta_key)
-if not raw then
+if not raw or string.match(raw, "^%s*{") == nil then
     return 0
 end
 
 local ok, meta = pcall(cjson.decode, raw)
-if not ok or type(meta) ~= "table" then
+if not ok or type(meta) ~= "table" or meta[1] ~= nil then
     return 0
 end
 
@@ -245,7 +282,12 @@ end
 
 local encoded = cjson.encode(meta)
 if preserve_ttl == "1" then
-    redis.call("SET", meta_key, encoded, "KEEPTTL")
+    local current_ttl = redis.call("TTL", meta_key)
+    if current_ttl > 0 then
+        redis.call("SET", meta_key, encoded, "KEEPTTL")
+    else
+        redis.call("SET", meta_key, encoded, "EX", ttl)
+    end
 else
     redis.call("SET", meta_key, encoded, "EX", ttl)
 end
@@ -276,7 +318,7 @@ if not existing_raw then
 end
 
 local ok, meta = pcall(cjson.decode, existing_raw)
-if not ok or type(meta) ~= "table" then
+if not ok or string.match(existing_raw, "^%s*{") == nil or type(meta) ~= "table" or meta[1] ~= nil then
     return 0
 end
 if type(meta["user_id"]) ~= "string" or meta["user_id"] == "" then
@@ -587,42 +629,66 @@ class ChatHistoryService:
         force_meta: Optional[Dict[str, Any]] = None,
         require_history_exists: bool = False,
     ) -> None:
-        """세션 메타와 ZSET score를 단일 지점에서 갱신하는 오케스트레이터.
+        """세션 메타와 ZSET score를 현재 Redis 값과 원자적으로 병합 갱신하는 오케스트레이터.
 
-        require_history_exists=True이면 history_key가 아직 존재할 때만
-        원자적으로 메타·ZSET을 갱신하여 clear_history 이후 빈 세션 부활을 차단한다.
+        Lua 내부에서 최신 메타데이터(예: 동시 rename된 name)를 보존한 채 병합하며,
+        require_history_exists=True이면 history_key가 아직 존재할 때만 갱신합니다.
         """
         now = now or _now_utc()
-        meta = await self._build_session_meta(
-            session_id,
-            user_id,
-            new_preview=new_preview,
-            now=now,
-            force_meta=force_meta,
+        now_iso = now.isoformat()
+        clean_user_id = (
+            user_id
+            or (force_meta.get("user_id") if isinstance(force_meta, dict) else None)
+            or ""
         )
-        effective_user_id = meta.get("user_id")
-        if require_history_exists:
-            user_sessions_key = (
-                self._user_sessions_key(effective_user_id)
-                if effective_user_id
-                else self._user_sessions_key("__none__")
-            )
-            await self._redis.eval(
-                _ATOMIC_TOUCH_IF_HISTORY_EXISTS_LUA,
-                3,
-                self._history_key(session_id),
-                self._session_meta_key(session_id),
-                user_sessions_key,
-                json.dumps(meta, ensure_ascii=False),
-                str(self.ttl),
-                session_id,
-                str(now.timestamp()),
-                "1" if effective_user_id else "0",
-            )
-            return
+        if not clean_user_id:
+            existing = await self._get_session_meta(session_id)
+            if isinstance(existing, dict) and isinstance(existing.get("user_id"), str):
+                clean_user_id = existing["user_id"]
 
-        await self._save_session_meta(session_id, meta)
-        await self._update_session_index(session_id, effective_user_id, now)
+        preview_source = new_preview
+        if (
+            preview_source is None
+            and isinstance(force_meta, dict)
+            and force_meta.get("preview") is not None
+        ):
+            preview_source = str(force_meta.get("preview"))
+        has_preview = "1" if preview_source is not None else "0"
+        preview_str = (
+            str(preview_source)[:_PREVIEW_MAX_LEN]  # type: ignore[index]
+            if preview_source is not None
+            else ""
+        )
+
+        force_name = (
+            str(force_meta.get("name"))
+            if isinstance(force_meta, dict) and force_meta.get("name")
+            else ""
+        )
+        has_force_name = "1" if force_name else "0"
+
+        user_sessions_key = (
+            self._user_sessions_key(clean_user_id)
+            if clean_user_id
+            else self._user_sessions_key("__none__")
+        )
+        await self._redis.eval(
+            _ATOMIC_TOUCH_SESSION_LUA,
+            3,
+            self._history_key(session_id),
+            self._session_meta_key(session_id),
+            user_sessions_key,
+            "1" if require_history_exists else "0",
+            session_id,
+            clean_user_id,
+            now_iso,
+            preview_str,
+            has_preview,
+            str(self.ttl),
+            str(now.timestamp()),
+            force_name,
+            has_force_name,
+        )
 
     # ── 공개 API ───────────────────────────────────────────────
 
