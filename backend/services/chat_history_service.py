@@ -131,14 +131,17 @@ return 1
 """
 
 # 세션 메타와 ZSET을 현재 Redis 값과 원자적으로 병합 갱신하는 Lua 스크립트
-# 동시 rename_session의 name 필드를 보존하며, require_history_exists=1이면 clear_history 이후 빈 세션 부활을 차단한다.
+# - 손상/배열 메타데이터는 -2 반환으로 거부(조용한 덮어쓰기 금지)
+# - KEYS[3]의 ZSET 소유자와 최신 meta.user_id가 다르면 -1 반환해 최신 소유자 ZSET 키로 재시도
+# - 다른 소유자의 세션을 덮어쓰려 하면 -3 반환으로 차단
+# - preserve_existing_fields=1(register_session)이면 동시 rename/메시지 업데이트를 덮어쓰지 않음
 _ATOMIC_TOUCH_SESSION_LUA = """
 local history_key = KEYS[1]
 local meta_key = KEYS[2]
 local user_sessions_key = KEYS[3]
 local require_history_exists = ARGV[1]
 local session_id = ARGV[2]
-local user_id = ARGV[3]
+local explicit_user_id = ARGV[3]
 local now_iso = ARGV[4]
 local new_preview = ARGV[5]
 local has_preview = ARGV[6]
@@ -146,6 +149,8 @@ local ttl = tonumber(ARGV[7])
 local score = tonumber(ARGV[8])
 local force_name = ARGV[9]
 local has_force_name = ARGV[10]
+local expected_zset_owner = ARGV[11]
+local preserve_existing_fields = ARGV[12]
 
 if require_history_exists == "1" and redis.call("EXISTS", history_key) == 0 then
     return 0
@@ -153,11 +158,33 @@ end
 
 local meta = {}
 local existing_raw = redis.call("GET", meta_key)
-if existing_raw and string.match(existing_raw, "^%s*{") ~= nil then
-    local ok, decoded = pcall(cjson.decode, existing_raw)
-    if ok and type(decoded) == "table" and decoded[1] == nil then
-        meta = decoded
+if existing_raw then
+    if string.match(existing_raw, "^%s*{") == nil then
+        return -2
     end
+    local ok, decoded = pcall(cjson.decode, existing_raw)
+    if not ok or type(decoded) ~= "table" or decoded[1] ~= nil then
+        return -2
+    end
+    meta = decoded
+end
+
+local current_owner = ""
+if type(meta["user_id"]) == "string" and meta["user_id"] ~= "" then
+    current_owner = meta["user_id"]
+end
+
+if explicit_user_id ~= "" and current_owner ~= "" and current_owner ~= explicit_user_id then
+    return -3
+end
+
+local effective_user_id = current_owner
+if effective_user_id == "" then
+    effective_user_id = explicit_user_id
+end
+
+if effective_user_id ~= expected_zset_owner then
+    return -1
 end
 
 meta["ephemeral_claim"] = nil
@@ -167,18 +194,34 @@ end
 if not meta["created_at"] then
     meta["created_at"] = now_iso
 end
-meta["last_active_at"] = now_iso
-if has_preview == "1" then
-    meta["preview"] = new_preview
-end
-if has_force_name == "1" then
-    meta["name"] = force_name
+
+local existing_score = tonumber(meta["last_active_ts"]) or 0
+local is_newer_or_equal = (score >= existing_score)
+if is_newer_or_equal then
+    meta["last_active_at"] = now_iso
+    meta["last_active_ts"] = score
 end
 
-local effective_user_id = user_id
-if effective_user_id == "" and type(meta["user_id"]) == "string" then
-    effective_user_id = meta["user_id"]
+if has_preview == "1" then
+    if preserve_existing_fields == "1" then
+        if meta["preview"] == nil or meta["preview"] == cjson.null or meta["preview"] == "" then
+            meta["preview"] = new_preview
+        end
+    elseif is_newer_or_equal then
+        meta["preview"] = new_preview
+    end
 end
+
+if has_force_name == "1" then
+    if preserve_existing_fields == "1" then
+        if meta["name"] == nil or meta["name"] == cjson.null or meta["name"] == "" then
+            meta["name"] = force_name
+        end
+    else
+        meta["name"] = force_name
+    end
+end
+
 if effective_user_id ~= "" then
     meta["user_id"] = effective_user_id
 end
@@ -283,7 +326,7 @@ end
 local encoded = cjson.encode(meta)
 if preserve_ttl == "1" then
     local current_ttl = redis.call("TTL", meta_key)
-    if current_ttl > 0 then
+    if current_ttl >= 0 then
         redis.call("SET", meta_key, encoded, "KEEPTTL")
     else
         redis.call("SET", meta_key, encoded, "EX", ttl)
@@ -628,23 +671,20 @@ class ChatHistoryService:
         now: Optional[datetime] = None,
         force_meta: Optional[Dict[str, Any]] = None,
         require_history_exists: bool = False,
+        preserve_existing_fields: bool = False,
     ) -> None:
         """세션 메타와 ZSET score를 현재 Redis 값과 원자적으로 병합 갱신하는 오케스트레이터.
 
-        Lua 내부에서 최신 메타데이터(예: 동시 rename된 name)를 보존한 채 병합하며,
-        require_history_exists=True이면 history_key가 아직 존재할 때만 갱신합니다.
+        Lua 내부에서 최신 메타데이터(예: 동시 rename된 name, 최신 소유자)를 보존한 채 병합하며,
+        ZSET 키 소유자 불일치 시 최신 소유자로 재시도하고 손상 메타데이터는 거부합니다.
         """
         now = now or _now_utc()
         now_iso = now.isoformat()
-        clean_user_id = (
+        explicit_user_id = (
             user_id
             or (force_meta.get("user_id") if isinstance(force_meta, dict) else None)
             or ""
         )
-        if not clean_user_id:
-            existing = await self._get_session_meta(session_id)
-            if isinstance(existing, dict) and isinstance(existing.get("user_id"), str):
-                clean_user_id = existing["user_id"]
 
         preview_source = new_preview
         if (
@@ -667,27 +707,49 @@ class ChatHistoryService:
         )
         has_force_name = "1" if force_name else "0"
 
-        user_sessions_key = (
-            self._user_sessions_key(clean_user_id)
-            if clean_user_id
-            else self._user_sessions_key("__none__")
-        )
-        await self._redis.eval(
-            _ATOMIC_TOUCH_SESSION_LUA,
-            3,
-            self._history_key(session_id),
-            self._session_meta_key(session_id),
-            user_sessions_key,
-            "1" if require_history_exists else "0",
-            session_id,
-            clean_user_id,
-            now_iso,
-            preview_str,
-            has_preview,
-            str(self.ttl),
-            str(now.timestamp()),
-            force_name,
-            has_force_name,
+        for _ in range(3):
+            expected_owner = explicit_user_id
+            if not expected_owner:
+                existing = await self._get_session_meta(session_id)
+                if isinstance(existing, dict) and isinstance(
+                    existing.get("user_id"), str
+                ):
+                    expected_owner = existing["user_id"]
+
+            user_sessions_key = (
+                self._user_sessions_key(expected_owner)
+                if expected_owner
+                else self._user_sessions_key("__none__")
+            )
+            res = int(
+                await self._redis.eval(
+                    _ATOMIC_TOUCH_SESSION_LUA,
+                    3,
+                    self._history_key(session_id),
+                    self._session_meta_key(session_id),
+                    user_sessions_key,
+                    "1" if require_history_exists else "0",
+                    session_id,
+                    explicit_user_id,
+                    now_iso,
+                    preview_str,
+                    has_preview,
+                    str(self.ttl),
+                    str(now.timestamp()),
+                    force_name,
+                    has_force_name,
+                    expected_owner,
+                    "1" if preserve_existing_fields else "0",
+                )
+            )
+            if res == -2:
+                raise ValueError("Invalid or corrupted session metadata in Redis.")
+            if res == -3:
+                raise ValueError("Session owner mismatch during touch.")
+            if res != -1:
+                return
+        raise RuntimeError(
+            "Failed to touch session atomically due to concurrent owner changes."
         )
 
     # ── 공개 API ───────────────────────────────────────────────
@@ -730,8 +792,13 @@ class ChatHistoryService:
                 "preview": preview,
             }
             # ZSET 갱신 포함: _touch_session에 완전 위임 (SSOT)
+            # 기존 동시 rename/메시지 업데이트를 덮어쓰지 않도록 preserve_existing_fields=True
             await self._touch_session(
-                session_id, user_id, now=now, force_meta=force_meta
+                session_id,
+                user_id,
+                now=now,
+                force_meta=force_meta,
+                preserve_existing_fields=True,
             )
 
         except (

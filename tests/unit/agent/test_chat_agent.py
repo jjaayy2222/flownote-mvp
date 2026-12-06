@@ -1244,7 +1244,9 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     score_str,
                     force_name,
                     has_force_name,
-                ) = args[3:13]
+                    expected_zset_owner,
+                    preserve_existing_fields,
+                ) = args[3:15]
                 if req_hist == "1" and hist_key not in redis_lists:
                     return 0
                 meta: Dict[str, Any] = {}
@@ -1252,27 +1254,48 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 if existing_raw:
                     try:
                         decoded = json.loads(existing_raw)
-                        if isinstance(decoded, dict):
-                            meta = decoded
                     except ValueError:
-                        pass
+                        return -2
+                    if not isinstance(decoded, dict):
+                        return -2
+                    meta = decoded
+                current_owner = (
+                    meta["user_id"]
+                    if isinstance(meta.get("user_id"), str) and meta["user_id"]
+                    else ""
+                )
+                if uid and current_owner and current_owner != uid:
+                    return -3
+                eff_uid = current_owner or uid
+                if eff_uid != expected_zset_owner:
+                    return -1
                 meta.pop("ephemeral_claim", None)
                 meta.setdefault("session_id", sid)
                 meta.setdefault("created_at", now_iso)
-                meta["last_active_at"] = now_iso
+                existing_score = float(meta.get("last_active_ts") or 0)
+                score_val = float(score_str)
+                is_newer = score_val >= existing_score
+                if is_newer:
+                    meta["last_active_at"] = now_iso
+                    meta["last_active_ts"] = score_val
                 if has_preview == "1":
-                    meta["preview"] = preview_str
+                    if preserve_existing_fields == "1":
+                        if not meta.get("preview"):
+                            meta["preview"] = preview_str
+                    elif is_newer:
+                        meta["preview"] = preview_str
                 if has_force_name == "1":
-                    meta["name"] = force_name
-                eff_uid = uid or (
-                    meta.get("user_id") if isinstance(meta.get("user_id"), str) else ""
-                )
+                    if preserve_existing_fields == "1":
+                        if not meta.get("name"):
+                            meta["name"] = force_name
+                    else:
+                        meta["name"] = force_name
                 if eff_uid:
                     meta["user_id"] = eff_uid
                 redis_kv[meta_key] = json.dumps(meta, ensure_ascii=False)
                 redis_ttls[meta_key] = int(ttl_str)
                 if eff_uid:
-                    redis_zsets.setdefault(zset_key, {})[sid] = float(score_str)
+                    redis_zsets.setdefault(zset_key, {})[sid] = score_val
                 return 1
             if script == _ATOMIC_CLEAR_HISTORY_LUA:
                 self.assertEqual(numkeys, 5)
@@ -1345,7 +1368,11 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     meta.pop("ephemeral_claim", None)
                 redis_kv[meta_key] = json.dumps(meta, ensure_ascii=False)
                 existing_ttl = redis_ttls.get(meta_key)
-                if preserve_ttl == "1" and existing_ttl and existing_ttl > 0:
+                if (
+                    preserve_ttl == "1"
+                    and existing_ttl is not None
+                    and existing_ttl >= 0
+                ):
                     redis_ttls[meta_key] = existing_ttl
                 else:
                     redis_ttls[meta_key] = int(ttl_str)
@@ -1599,6 +1626,28 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 redis_ttls["chat:session:meta:ttl-missing-session"], history_svc.ttl
             )
 
+            # 1초 미만 임박 TTL(0s) 보존 검증
+            redis_kv["chat:session:meta:ttl-subsecond-session"] = json.dumps(
+                {
+                    "session_id": "ttl-subsecond-session",
+                    "user_id": "user-1",
+                    "ephemeral_claim": True,
+                }
+            )
+            redis_ttls["chat:session:meta:ttl-subsecond-session"] = 0
+            await history_svc.clear_ephemeral_claim("ttl-subsecond-session")
+            self.assertEqual(redis_ttls["chat:session:meta:ttl-subsecond-session"], 0)
+            self.assertIn("current_ttl >= 0", _ATOMIC_UPDATE_SESSION_META_LUA)
+
+            # _touch_session이 배열/손상 메타데이터를 조용히 덮어쓰지 않고 ValueError를 발생시키는지 검증
+            with self.assertRaises(ValueError):
+                await history_svc._touch_session(
+                    "array-session", "user-1", new_preview="x"
+                )
+            self.assertEqual(
+                redis_kv["chat:session:meta:array-session"], '["not", "an", "object"]'
+            )
+
             # _touch_session이 동시 rename_session된 name 필드를 덮어쓰지 않고 병합 보존하는지 검증
             await history_svc.rename_session(_TEST_SESSION_ID, "유저가 지정한 제목")
             await history_svc.add_message(
@@ -1611,6 +1660,62 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             merged_meta = json.loads(redis_kv[f"chat:session:meta:{_TEST_SESSION_ID}"])
             self.assertEqual(merged_meta["name"], "유저가 지정한 제목")
             self.assertEqual(merged_meta["preview"], "새 응답으로 preview만 갱신")
+
+            # register_session이 동시 rename_session / add_message 결과를 덮어쓰지 않는지 검증
+            await history_svc.register_session(
+                _TEST_SESSION_ID,
+                "user-1",
+                name="오래된 등록 제목",
+                preview="오래된 등록 미리보기",
+            )
+            preserved_meta = json.loads(
+                redis_kv[f"chat:session:meta:{_TEST_SESSION_ID}"]
+            )
+            self.assertEqual(preserved_meta["name"], "유저가 지정한 제목")
+            self.assertEqual(preserved_meta["preview"], "새 응답으로 preview만 갱신")
+
+            # 실제 동시 경합 재현: add_message의 _touch_session이 메타를 읽은 직후 rename_session이 먼저 커밋되어도 이름 보존
+            read_started = asyncio.Event()
+            rename_done = asyncio.Event()
+            orig_get = mock_redis.get
+
+            async def _interleaving_get(key: str) -> Optional[str]:
+                val = await orig_get(key)
+                if (
+                    key == f"chat:session:meta:{_TEST_SESSION_ID}"
+                    and not read_started.is_set()
+                ):
+                    read_started.set()
+                    await rename_done.wait()
+                return val
+
+            mock_redis.get = AsyncMock(side_effect=_interleaving_get)
+
+            async def _concurrent_rename() -> None:
+                await read_started.wait()
+                await history_svc.rename_session(
+                    _TEST_SESSION_ID, "경합 중 변경된 제목"
+                )
+                rename_done.set()
+
+            await asyncio.gather(
+                history_svc.add_message(
+                    _TEST_SESSION_ID,
+                    "assistant",
+                    "경합 중 새 응답",
+                    turn_id="turn-race-001",
+                    user_id=None,
+                ),
+                _concurrent_rename(),
+            )
+            mock_redis.get = orig_get
+            raced_meta = json.loads(redis_kv[f"chat:session:meta:{_TEST_SESSION_ID}"])
+            self.assertEqual(raced_meta["name"], "경합 중 변경된 제목")
+            self.assertEqual(raced_meta["preview"], "경합 중 새 응답")
+
+            # 다른 소유자의 세션을 register_session으로 덮어쓰려 하면 거부(ValueError)
+            with self.assertRaises(ValueError):
+                await history_svc.register_session(_TEST_SESSION_ID, "other-user")
 
             # 5-4) _save_chat_history 조기 반환 시 clear_ephemeral_claim 장애가 멱등성 성공(False)을 깨뜨리지 않음
             svc_best_effort, hist_best_effort = self._build_test_chat_service()
@@ -1634,7 +1739,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
 
             # 6) limit=None 전체 조회 반환 결과 검증
             full_history = await history_svc.get_history(_TEST_SESSION_ID, limit=None)
-            self.assertEqual(len(full_history), 28)
+            self.assertEqual(len(full_history), 29)
             self.assertEqual(full_history[0].content, "첫 질의")
             self.assertEqual(full_history[1].content, "중복 방지 답변")
 
