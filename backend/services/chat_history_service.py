@@ -47,16 +47,38 @@ _DEDUP_FALLBACK_SCAN_LIMIT = 20
 # 피드백 통계 최대 반환 건수 (DRY: 엔드포인트와 서비스 계층 단일 진실 공급원)
 MAX_FEEDBACK_STATS_LIMIT = 500
 
-# 동일 (role, turn_id) 또는 message_id의 중복 저장을 Redis Set(O(1)) + 레거시/만료 백필로 차단하는 Lua 스크립트
+# 동일 (role, turn_id) 또는 message_id의 중복 저장을 Redis Set(O(1)) + 레거시/만료 백필로 차단하고,
+# RPUSH 직전에 세션 메타데이터 유효성과 소유권을 원자적으로 검증하는 Lua 스크립트
 _ATOMIC_ADD_MESSAGE_LUA = """
 local key = KEYS[1]
 local dedup_key = KEYS[2]
+local meta_key = KEYS[3]
 local payload = ARGV[1]
 local ttl = tonumber(ARGV[2])
 local role = ARGV[3]
 local turn_id = ARGV[4]
 local message_id = ARGV[5]
 local tail_limit = tonumber(ARGV[6]) or 20
+local expected_user_id = ARGV[7] or ""
+
+local existing_meta_raw = redis.call("GET", meta_key)
+if existing_meta_raw then
+    if string.match(existing_meta_raw, "^%s*{") == nil then
+        return -2
+    end
+    local ok_m, meta_obj = pcall(cjson.decode, existing_meta_raw)
+    if not ok_m or type(meta_obj) ~= "table" or meta_obj[1] ~= nil then
+        return -2
+    end
+    if meta_obj["user_id"] ~= nil and meta_obj["user_id"] ~= cjson.null then
+        if type(meta_obj["user_id"]) ~= "string" then
+            return -2
+        end
+        if expected_user_id ~= "" and meta_obj["user_id"] ~= "" and meta_obj["user_id"] ~= expected_user_id then
+            return -3
+        end
+    end
+end
 
 local msg_token = ""
 if message_id ~= "" then
@@ -124,9 +146,7 @@ end
 if turn_token ~= "" then
     redis.call("SADD", dedup_key, turn_token)
 end
-if msg_token ~= "" or turn_token ~= "" then
-    redis.call("EXPIRE", dedup_key, ttl)
-end
+redis.call("EXPIRE", dedup_key, ttl)
 return 1
 """
 
@@ -152,11 +172,14 @@ local has_force_name = ARGV[10]
 local expected_zset_owner = ARGV[11]
 local preserve_existing_fields = ARGV[12]
 
+local legacy_existing_score = tonumber(ARGV[13]) or 0
+
 if require_history_exists == "1" and redis.call("EXISTS", history_key) == 0 then
     return 0
 end
 
 local meta = {}
+local is_new_meta = true
 local existing_raw = redis.call("GET", meta_key)
 if existing_raw then
     if string.match(existing_raw, "^%s*{") == nil then
@@ -167,10 +190,14 @@ if existing_raw then
         return -2
     end
     meta = decoded
+    is_new_meta = false
 end
 
 local current_owner = ""
-if type(meta["user_id"]) == "string" and meta["user_id"] ~= "" then
+if meta["user_id"] ~= nil and meta["user_id"] ~= cjson.null then
+    if type(meta["user_id"]) ~= "string" then
+        return -2
+    end
     current_owner = meta["user_id"]
 end
 
@@ -195,11 +222,13 @@ if not meta["created_at"] then
     meta["created_at"] = now_iso
 end
 
-local existing_score = tonumber(meta["last_active_ts"]) or 0
-local is_newer_or_equal = (score >= existing_score)
-if is_newer_or_equal then
+local existing_score = tonumber(meta["last_active_ts"]) or legacy_existing_score
+local is_strictly_newer = is_new_meta or (score > existing_score)
+if is_strictly_newer then
     meta["last_active_at"] = now_iso
     meta["last_active_ts"] = score
+elseif not meta["last_active_ts"] and existing_score > 0 then
+    meta["last_active_ts"] = existing_score
 end
 
 if has_preview == "1" then
@@ -207,7 +236,7 @@ if has_preview == "1" then
         if meta["preview"] == nil or meta["preview"] == cjson.null or meta["preview"] == "" then
             meta["preview"] = new_preview
         end
-    elseif is_newer_or_equal then
+    elseif is_strictly_newer then
         meta["preview"] = new_preview
     end
 end
@@ -228,7 +257,13 @@ end
 
 redis.call("SET", meta_key, cjson.encode(meta), "EX", ttl)
 if effective_user_id ~= "" then
-    redis.call("ZADD", user_sessions_key, score, session_id)
+    if is_strictly_newer or not redis.call("ZSCORE", user_sessions_key, session_id) then
+        local zset_score = score
+        if not is_strictly_newer and existing_score > score then
+            zset_score = existing_score
+        end
+        redis.call("ZADD", user_sessions_key, zset_score, session_id)
+    end
     redis.call("EXPIRE", user_sessions_key, ttl)
 end
 return 1
@@ -709,12 +744,22 @@ class ChatHistoryService:
 
         for _ in range(3):
             expected_owner = explicit_user_id
-            if not expected_owner:
-                existing = await self._get_session_meta(session_id)
-                if isinstance(existing, dict) and isinstance(
-                    existing.get("user_id"), str
-                ):
-                    expected_owner = existing["user_id"]
+            legacy_existing_score = 0.0
+            existing = await self._get_session_meta(session_id)
+            if isinstance(existing, dict):
+                raw_owner = existing.get("user_id")
+                if raw_owner is not None and not isinstance(raw_owner, str):
+                    raise ValueError("Invalid or corrupted session metadata in Redis.")
+                if not expected_owner and isinstance(raw_owner, str):
+                    expected_owner = raw_owner
+                raw_last_active = existing.get("last_active_at")
+                if isinstance(raw_last_active, str):
+                    try:
+                        legacy_existing_score = datetime.fromisoformat(
+                            raw_last_active
+                        ).timestamp()
+                    except ValueError:
+                        legacy_existing_score = 0.0
 
             user_sessions_key = (
                 self._user_sessions_key(expected_owner)
@@ -740,6 +785,7 @@ class ChatHistoryService:
                     has_force_name,
                     expected_owner,
                     "1" if preserve_existing_fields else "0",
+                    str(legacy_existing_score),
                 )
             )
             if res == -2:
@@ -954,25 +1000,28 @@ class ChatHistoryService:
 
             payload_json = json.dumps(message)
             dedup_key = self._dedup_key(session_id)
-            if clean_turn_id or clean_message_id:
-                added_raw = await self._redis.eval(
+            clean_user_id = user_id.strip() if (user_id and user_id.strip()) else ""
+            added_raw = int(
+                await self._redis.eval(
                     _ATOMIC_ADD_MESSAGE_LUA,
-                    2,
+                    3,
                     key,
                     dedup_key,
+                    self._session_meta_key(session_id),
                     payload_json,
                     str(self.ttl),
                     role,
                     clean_turn_id,
                     clean_message_id,
                     str(_DEDUP_FALLBACK_SCAN_LIMIT),
+                    clean_user_id,
                 )
-                added = bool(int(added_raw))
-            else:
-                await self._redis.rpush(key, payload_json)
-                await self._redis.expire(key, self.ttl)
-                await self._redis.expire(dedup_key, self.ttl)
-                added = True
+            )
+            if added_raw == -2:
+                raise ValueError("Invalid or corrupted session metadata in Redis.")
+            if added_raw == -3:
+                raise ValueError("Session owner mismatch while adding message.")
+            added = bool(added_raw)
 
             if added:
                 await self._touch_session(
@@ -984,7 +1033,7 @@ class ChatHistoryService:
                 )
             else:
                 # 중복 재시도가 기존 preview나 활성 순서를 덮어쓰지 않도록 보호하면서도,
-                # 누락된 메타데이터 또는 누락된 ZSET 인덱스 항목만 안전하게 복구합니다.
+                # 소유권 검증 후 누락된 메타데이터 또는 누락된 ZSET 인덱스 항목만 안전하게 복구합니다.
                 existing_meta = await self._get_session_meta(session_id)
                 if existing_meta is None:
                     await self._touch_session(
@@ -995,7 +1044,16 @@ class ChatHistoryService:
                         require_history_exists=True,
                     )
                 else:
-                    owner = user_id or existing_meta.get("user_id")
+                    raw_owner = existing_meta.get("user_id")
+                    if raw_owner is not None and not isinstance(raw_owner, str):
+                        raise ValueError(
+                            "Invalid or corrupted session metadata in Redis."
+                        )
+                    if clean_user_id and raw_owner and raw_owner != clean_user_id:
+                        raise ValueError("Session owner mismatch on duplicate message.")
+                    owner = clean_user_id or (
+                        raw_owner if isinstance(raw_owner, str) else ""
+                    )
                     if owner:
                         user_sessions_key = self._user_sessions_key(owner)
                         existing_score = await self._redis.zscore(

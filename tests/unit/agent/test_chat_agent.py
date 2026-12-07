@@ -1182,8 +1182,8 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
 
         async def _eval(script: str, numkeys: int, *args: Any) -> int:
             if script == _ATOMIC_ADD_MESSAGE_LUA:
-                self.assertEqual(numkeys, 2)
-                hist_key, dedup_key = args[0], args[1]
+                self.assertEqual(numkeys, 3)
+                hist_key, dedup_key, meta_key = args[0], args[1], args[2]
                 (
                     payload_json,
                     _ttl_str,
@@ -1191,7 +1191,22 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     turn_id,
                     message_id,
                     tail_limit_str,
-                ) = args[2:8]
+                    expected_user_id,
+                ) = args[3:10]
+                existing_meta_raw = redis_kv.get(meta_key)
+                if existing_meta_raw:
+                    try:
+                        meta_obj = json.loads(existing_meta_raw)
+                    except ValueError:
+                        return -2
+                    if not isinstance(meta_obj, dict):
+                        return -2
+                    raw_uid = meta_obj.get("user_id")
+                    if raw_uid is not None:
+                        if not isinstance(raw_uid, str):
+                            return -2
+                        if expected_user_id and raw_uid and raw_uid != expected_user_id:
+                            return -3
                 tail_limit = int(tail_limit_str)
                 dedup_exists = dedup_key in redis_sets
                 dedup_set = redis_sets.setdefault(dedup_key, set())
@@ -1199,31 +1214,32 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     return 0
                 if turn_id and f"turn:{role}:{turn_id}" in dedup_set:
                     return 0
-                scan_items = (
-                    redis_lists.get(hist_key, [])[-tail_limit:]
-                    if dedup_exists
-                    else redis_lists.get(hist_key, [])
-                )
-                dup_found = False
-                for raw in scan_items:
-                    msg = json.loads(raw)
-                    if not dedup_exists:
-                        if msg.get("message_id"):
-                            dedup_set.add(f"msg:{msg['message_id']}")
-                        if msg.get("turn_id") and msg.get("role"):
-                            dedup_set.add(f"turn:{msg['role']}:{msg['turn_id']}")
-                    if (message_id and msg.get("message_id") == message_id) or (
-                        turn_id
-                        and msg.get("role") == role
-                        and msg.get("turn_id") == turn_id
-                    ):
-                        dup_found = True
-                if dup_found:
-                    if message_id:
-                        dedup_set.add(f"msg:{message_id}")
-                    if turn_id:
-                        dedup_set.add(f"turn:{role}:{turn_id}")
-                    return 0
+                if turn_id or message_id:
+                    scan_items = (
+                        redis_lists.get(hist_key, [])[-tail_limit:]
+                        if dedup_exists
+                        else redis_lists.get(hist_key, [])
+                    )
+                    dup_found = False
+                    for raw in scan_items:
+                        msg = json.loads(raw)
+                        if not dedup_exists:
+                            if msg.get("message_id"):
+                                dedup_set.add(f"msg:{msg['message_id']}")
+                            if msg.get("turn_id") and msg.get("role"):
+                                dedup_set.add(f"turn:{msg['role']}:{msg['turn_id']}")
+                        if (message_id and msg.get("message_id") == message_id) or (
+                            turn_id
+                            and msg.get("role") == role
+                            and msg.get("turn_id") == turn_id
+                        ):
+                            dup_found = True
+                    if dup_found:
+                        if message_id:
+                            dedup_set.add(f"msg:{message_id}")
+                        if turn_id:
+                            dedup_set.add(f"turn:{role}:{turn_id}")
+                        return 0
                 redis_lists.setdefault(hist_key, []).append(payload_json)
                 if message_id:
                     dedup_set.add(f"msg:{message_id}")
@@ -1246,10 +1262,12 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     has_force_name,
                     expected_zset_owner,
                     preserve_existing_fields,
-                ) = args[3:15]
+                    legacy_existing_score_str,
+                ) = args[3:16]
                 if req_hist == "1" and hist_key not in redis_lists:
                     return 0
                 meta: Dict[str, Any] = {}
+                is_new_meta = True
                 existing_raw = redis_kv.get(meta_key)
                 if existing_raw:
                     try:
@@ -1259,11 +1277,11 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     if not isinstance(decoded, dict):
                         return -2
                     meta = decoded
-                current_owner = (
-                    meta["user_id"]
-                    if isinstance(meta.get("user_id"), str) and meta["user_id"]
-                    else ""
-                )
+                    is_new_meta = False
+                raw_owner = meta.get("user_id")
+                if raw_owner is not None and not isinstance(raw_owner, str):
+                    return -2
+                current_owner = raw_owner if isinstance(raw_owner, str) else ""
                 if uid and current_owner and current_owner != uid:
                     return -3
                 eff_uid = current_owner or uid
@@ -1272,12 +1290,16 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 meta.pop("ephemeral_claim", None)
                 meta.setdefault("session_id", sid)
                 meta.setdefault("created_at", now_iso)
-                existing_score = float(meta.get("last_active_ts") or 0)
+                existing_score = float(
+                    meta.get("last_active_ts") or float(legacy_existing_score_str)
+                )
                 score_val = float(score_str)
-                is_newer = score_val >= existing_score
+                is_newer = is_new_meta or (score_val > existing_score)
                 if is_newer:
                     meta["last_active_at"] = now_iso
                     meta["last_active_ts"] = score_val
+                elif not meta.get("last_active_ts") and existing_score > 0:
+                    meta["last_active_ts"] = existing_score
                 if has_preview == "1":
                     if preserve_existing_fields == "1":
                         if not meta.get("preview"):
@@ -1295,7 +1317,11 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 redis_kv[meta_key] = json.dumps(meta, ensure_ascii=False)
                 redis_ttls[meta_key] = int(ttl_str)
                 if eff_uid:
-                    redis_zsets.setdefault(zset_key, {})[sid] = score_val
+                    zset_map = redis_zsets.setdefault(zset_key, {})
+                    if is_newer or sid not in zset_map:
+                        zset_map[sid] = (
+                            score_val if is_newer else max(score_val, existing_score)
+                        )
                 return 1
             if script == _ATOMIC_CLEAR_HISTORY_LUA:
                 self.assertEqual(numkeys, 5)
@@ -1716,6 +1742,70 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             # 다른 소유자의 세션을 register_session으로 덮어쓰려 하면 거부(ValueError)
             with self.assertRaises(ValueError):
                 await history_svc.register_session(_TEST_SESSION_ID, "other-user")
+
+            # 타 소유자 세션에 add_message 시도 시 거부(ValueError)되고 히스토리에 메시지가 남지 않음 검증
+            hist_len_before = len(redis_lists[f"chat:history:{_TEST_SESSION_ID}"])
+            with self.assertRaises(ValueError):
+                await history_svc.add_message(
+                    _TEST_SESSION_ID,
+                    "user",
+                    "권한 없는 메시지",
+                    turn_id="turn-unauth-001",
+                    user_id="other-user",
+                )
+            self.assertEqual(
+                len(redis_lists[f"chat:history:{_TEST_SESSION_ID}"]), hist_len_before
+            )
+
+            # 비문자열 user_id가 있는 손상 메타데이터는 미소유로 취급하지 않고 거부(ValueError)
+            redis_kv["chat:session:meta:non-str-owner"] = json.dumps(
+                {"session_id": "non-str-owner", "user_id": 12345}
+            )
+            with self.assertRaises(ValueError):
+                await history_svc._touch_session(
+                    "non-str-owner", "attacker", new_preview="hijack"
+                )
+            self.assertEqual(
+                json.loads(redis_kv["chat:session:meta:non-str-owner"])["user_id"],
+                12345,
+            )
+
+            # 레거시 메타(last_active_ts 없음, last_active_at만 존재)에 더 오래되거나 동률인 touch가 와도 점수와 preview가 되돌아가지 않음
+            from datetime import datetime, timezone
+
+            newer_dt = datetime(2030, 1, 1, 0, 0, 10, tzinfo=timezone.utc)
+            older_dt = datetime(2030, 1, 1, 0, 0, 5, tzinfo=timezone.utc)
+            redis_kv["chat:session:meta:legacy-ts-session"] = json.dumps(
+                {
+                    "session_id": "legacy-ts-session",
+                    "user_id": "user-1",
+                    "last_active_at": newer_dt.isoformat(),
+                    "preview": "최신 레거시 미리보기",
+                }
+            )
+            redis_zsets.setdefault("chat:user:sessions:user-1", {})[
+                "legacy-ts-session"
+            ] = newer_dt.timestamp()
+            await history_svc._touch_session(
+                "legacy-ts-session",
+                "user-1",
+                new_preview="지연된 과거 미리보기",
+                now=older_dt,
+            )
+            await history_svc._touch_session(
+                "legacy-ts-session",
+                "user-1",
+                new_preview="동률 시각 미리보기",
+                now=newer_dt,
+            )
+            legacy_meta_after = json.loads(
+                redis_kv["chat:session:meta:legacy-ts-session"]
+            )
+            self.assertEqual(legacy_meta_after["preview"], "최신 레거시 미리보기")
+            self.assertEqual(
+                redis_zsets["chat:user:sessions:user-1"]["legacy-ts-session"],
+                newer_dt.timestamp(),
+            )
 
             # 5-4) _save_chat_history 조기 반환 시 clear_ephemeral_claim 장애가 멱등성 성공(False)을 깨뜨리지 않음
             svc_best_effort, hist_best_effort = self._build_test_chat_service()
