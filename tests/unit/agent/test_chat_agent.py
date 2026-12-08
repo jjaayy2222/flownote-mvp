@@ -1140,6 +1140,17 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         redis_ttls: Dict[str, Optional[int]] = {}
         redis_zsets: Dict[str, Dict[str, float]] = {}
 
+        def _key_type(key: str) -> str:
+            if key in redis_lists:
+                return "list"
+            if key in redis_sets:
+                return "set"
+            if key in redis_kv:
+                return "string"
+            if key in redis_zsets:
+                return "zset"
+            return "none"
+
         async def _lrange(key: str, start: int, end: int) -> List[str]:
             items = redis_lists.get(key, [])
             if not items:
@@ -1195,24 +1206,62 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     now_iso,
                     score_str,
                     sid,
-                ) = args[4:14]
+                    py_zscore_str,
+                    py_zscore_iso,
+                ) = args[4:16]
+                if _key_type(hist_key) not in ("none", "list"):
+                    return -4
+                if _key_type(dedup_key) not in ("none", "set"):
+                    return -4
+                if _key_type(meta_key) not in ("none", "string"):
+                    return -4
+                if expected_user_id and _key_type(zset_key) not in ("none", "zset"):
+                    return -4
                 existing_meta_raw = redis_kv.get(meta_key)
+                meta_obj: Optional[Dict[str, Any]] = None
+                existing_meta_score = 0.0
                 if existing_meta_raw:
                     try:
-                        meta_obj = json.loads(existing_meta_raw)
+                        decoded_meta = json.loads(existing_meta_raw)
                     except ValueError:
                         return -2
-                    if not isinstance(meta_obj, dict):
+                    if not isinstance(decoded_meta, dict):
                         return -2
-                    if "user_id" in meta_obj:
+                    meta_obj = decoded_meta
+                    if "user_id" in meta_obj and meta_obj["user_id"] is not None:
                         raw_uid = meta_obj["user_id"]
-                        if not isinstance(raw_uid, str) or not raw_uid:
+                        if not isinstance(raw_uid, str) or not raw_uid.strip():
                             return -2
-                        if not expected_user_id or raw_uid != expected_user_id:
+                        stored_owner = raw_uid.strip()
+                        if not expected_user_id or stored_owner != expected_user_id:
                             return -3
+                        meta_obj["user_id"] = stored_owner
+                    elif "user_id" in meta_obj and meta_obj["user_id"] is None:
+                        return -2
+                    if (
+                        "last_active_ts" in meta_obj
+                        and meta_obj["last_active_ts"] is not None
+                    ):
+                        raw_ts = meta_obj["last_active_ts"]
+                        if isinstance(raw_ts, bool) or not isinstance(
+                            raw_ts, (int, float)
+                        ):
+                            return -5
+                        existing_meta_score = float(raw_ts)
+                    if (
+                        "last_active_at" in meta_obj
+                        and meta_obj["last_active_at"] is not None
+                    ):
+                        raw_at = meta_obj["last_active_at"]
+                        if (
+                            not isinstance(raw_at, str)
+                            or len(raw_at) < 10
+                            or raw_at[4] != "-"
+                        ):
+                            return -5
                 tail_limit = int(tail_limit_str)
                 dedup_exists = dedup_key in redis_sets
-                dedup_set = redis_sets.setdefault(dedup_key, set())
+                dedup_set = redis_sets.get(dedup_key, set())
                 if message_id and f"msg:{message_id}" in dedup_set:
                     return 0
                 if turn_id and f"turn:{role}:{turn_id}" in dedup_set:
@@ -1227,6 +1276,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     for raw in scan_items:
                         msg = json.loads(raw)
                         if not dedup_exists:
+                            dedup_set = redis_sets.setdefault(dedup_key, set())
                             if msg.get("message_id"):
                                 dedup_set.add(f"msg:{msg['message_id']}")
                             if msg.get("turn_id") and msg.get("role"):
@@ -1238,30 +1288,66 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                         ):
                             dup_found = True
                     if dup_found:
+                        dedup_set = redis_sets.setdefault(dedup_key, set())
                         if message_id:
                             dedup_set.add(f"msg:{message_id}")
                         if turn_id:
                             dedup_set.add(f"turn:{role}:{turn_id}")
                         return 0
-                if not existing_meta_raw and expected_user_id and sid:
-                    redis_kv[meta_key] = json.dumps(
-                        {
+                if (
+                    (not meta_obj or meta_obj.get("user_id") is None)
+                    and expected_user_id
+                    and sid
+                ):
+                    score_val = float(score_str)
+                    has_zscore = sid in redis_zsets.get(zset_key, {})
+                    existing_zscore = float(redis_zsets.get(zset_key, {}).get(sid, 0.0))
+                    py_zscore = float(py_zscore_str)
+                    if (
+                        has_zscore
+                        and existing_zscore > score_val
+                        and (
+                            abs(existing_zscore - py_zscore) > 1e-6 or not py_zscore_iso
+                        )
+                    ):
+                        return -6
+                    claim_score = max(existing_zscore, existing_meta_score, score_val)
+                    claim_meta: Dict[str, Any] = (
+                        dict(meta_obj)
+                        if meta_obj is not None
+                        else {
                             "session_id": sid,
-                            "user_id": expected_user_id,
                             "created_at": now_iso,
-                            "last_active_at": now_iso,
-                            "last_active_ts": float(score_str),
                             "ephemeral_claim": True,
-                        },
-                        ensure_ascii=False,
+                        }
                     )
+                    claim_meta.setdefault("session_id", sid)
+                    claim_meta.setdefault("created_at", now_iso)
+                    claim_meta["user_id"] = expected_user_id
+                    if (
+                        has_zscore
+                        and existing_zscore >= score_val
+                        and existing_zscore >= existing_meta_score
+                        and py_zscore_iso
+                    ):
+                        claim_meta["last_active_at"] = py_zscore_iso
+                        claim_meta["last_active_ts"] = existing_zscore
+                    elif (
+                        score_val > existing_meta_score
+                        or "last_active_ts" not in claim_meta
+                    ):
+                        claim_meta["last_active_at"] = now_iso
+                        claim_meta["last_active_ts"] = score_val
+                    redis_kv[meta_key] = json.dumps(claim_meta, ensure_ascii=False)
                     redis_ttls[meta_key] = int(ttl_str)
-                    redis_zsets.setdefault(zset_key, {})[sid] = float(score_str)
+                    redis_zsets.setdefault(zset_key, {})[sid] = claim_score
                 redis_lists.setdefault(hist_key, []).append(payload_json)
                 if message_id:
-                    dedup_set.add(f"msg:{message_id}")
+                    redis_sets.setdefault(dedup_key, set()).add(f"msg:{message_id}")
                 if turn_id:
-                    dedup_set.add(f"turn:{role}:{turn_id}")
+                    redis_sets.setdefault(dedup_key, set()).add(
+                        f"turn:{role}:{turn_id}"
+                    )
                 return 1
             if script == _ATOMIC_TOUCH_SESSION_LUA:
                 self.assertEqual(numkeys, 3)
@@ -1280,7 +1366,15 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     expected_zset_owner,
                     preserve_existing_fields,
                     legacy_existing_score_str,
-                ) = args[3:16]
+                    py_zscore_str,
+                    py_zscore_iso,
+                ) = args[3:18]
+                if _key_type(hist_key) not in ("none", "list"):
+                    return -4
+                if _key_type(meta_key) not in ("none", "string"):
+                    return -4
+                if expected_zset_owner and _key_type(zset_key) not in ("none", "zset"):
+                    return -4
                 if req_hist == "1" and hist_key not in redis_lists:
                     return 0
                 meta: Dict[str, Any] = {}
@@ -1297,9 +1391,9 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     is_new_meta = False
                 if "user_id" in meta:
                     raw_owner = meta["user_id"]
-                    if not isinstance(raw_owner, str) or not raw_owner:
+                    if not isinstance(raw_owner, str) or not raw_owner.strip():
                         return -2
-                    current_owner = raw_owner
+                    current_owner = raw_owner.strip()
                 else:
                     current_owner = ""
                 if uid and current_owner and current_owner != uid:
@@ -1307,33 +1401,60 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 eff_uid = current_owner or uid
                 if eff_uid != expected_zset_owner:
                     return -1
+                if "last_active_ts" in meta and meta["last_active_ts"] is not None:
+                    raw_ts = meta["last_active_ts"]
+                    if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+                        return -5
+                if "last_active_at" in meta and meta["last_active_at"] is not None:
+                    raw_at = meta["last_active_at"]
+                    if (
+                        not isinstance(raw_at, str)
+                        or len(raw_at) < 10
+                        or raw_at[4] != "-"
+                    ):
+                        return -5
+                was_ephemeral_claim = meta.get("ephemeral_claim") is True
                 meta.pop("ephemeral_claim", None)
                 meta.setdefault("session_id", sid)
                 meta.setdefault("created_at", now_iso)
                 meta_score = float(
-                    meta.get("last_active_ts") or float(legacy_existing_score_str)
+                    meta["last_active_ts"]
+                    if meta.get("last_active_ts") is not None
+                    else float(legacy_existing_score_str)
                 )
+                has_zscore = bool(eff_uid and sid in redis_zsets.get(zset_key, {}))
                 existing_zscore = (
                     float(redis_zsets.get(zset_key, {}).get(sid, 0.0))
-                    if eff_uid
+                    if has_zscore
                     else 0.0
                 )
                 baseline_score = max(meta_score, existing_zscore)
                 score_val = float(score_str)
                 is_newer = (
-                    is_new_meta and existing_zscore == 0.0
+                    is_new_meta and not has_zscore
                 ) or score_val > baseline_score
                 max_score = max(baseline_score, score_val)
                 if is_newer:
                     meta["last_active_at"] = now_iso
                     meta["last_active_ts"] = score_val
+                elif has_zscore and existing_zscore > meta_score:
+                    py_zscore = float(py_zscore_str)
+                    if abs(existing_zscore - py_zscore) > 1e-6 or not py_zscore_iso:
+                        return -6
+                    meta["last_active_at"] = py_zscore_iso
+                    meta["last_active_ts"] = existing_zscore
                 elif not meta.get("last_active_ts") and baseline_score > 0:
                     meta["last_active_ts"] = baseline_score
+                is_preview_missing = not meta.get("preview")
                 if has_preview == "1":
                     if preserve_existing_fields == "1":
-                        if not meta.get("preview"):
+                        if is_preview_missing:
                             meta["preview"] = preview_str
-                    elif is_newer:
+                    elif (
+                        is_newer
+                        or (was_ephemeral_claim and is_preview_missing)
+                        or is_preview_missing
+                    ):
                         meta["preview"] = preview_str
                 if has_force_name == "1":
                     if preserve_existing_fields == "1":
@@ -1358,10 +1479,13 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 if meta_raw:
                     meta = json.loads(meta_raw)
                     if isinstance(meta, dict) and isinstance(meta.get("user_id"), str):
-                        latest_owner = meta["user_id"]
-                        if latest_owner not in (expected_meta_uid, explicit_uid):
+                        latest_owner = meta["user_id"].strip()
+                        if latest_owner and latest_owner not in (
+                            expected_meta_uid,
+                            explicit_uid,
+                        ):
                             return 0
-                        if latest_owner == expected_meta_uid:
+                        if latest_owner and latest_owner == expected_meta_uid:
                             redis_zsets.get(meta_zset_key, {}).pop(sid, None)
                 if explicit_uid:
                     redis_zsets.get(explicit_zset_key, {}).pop(sid, None)
@@ -1392,8 +1516,14 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     if (has_preview_key and meta["preview"] is None)
                     else meta.get("preview")
                 )
+                stored_uid = (
+                    meta.get("user_id").strip()
+                    if isinstance(meta.get("user_id"), str)
+                    else ""
+                )
                 if (
-                    meta.get("user_id") != caller_uid
+                    not stored_uid
+                    or stored_uid != caller_uid
                     or meta.get("ephemeral_claim") is not True
                     or (preview_val is not None and preview_val is not cjson_null)
                 ):
@@ -1434,19 +1564,28 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 caller_uid, meta_json, ttl_str, sid, score_str = args[2:7]
                 if not caller_uid:
                     return 0
+                if _key_type(meta_key) not in ("none", "string") or _key_type(
+                    zset_key
+                ) not in ("none", "zset"):
+                    return -4
                 existing_raw = redis_kv.get(meta_key)
                 if not existing_raw:
+                    existing_z = float(redis_zsets.get(zset_key, {}).get(sid, 0.0))
+                    claim_score = max(existing_z, float(score_str))
                     redis_kv[meta_key] = meta_json
                     redis_ttls[meta_key] = int(ttl_str)
-                    redis_zsets.setdefault(zset_key, {})[sid] = float(score_str)
+                    redis_zsets.setdefault(zset_key, {})[sid] = claim_score
                     return 1
                 try:
                     meta = json.loads(existing_raw)
                 except ValueError:
                     return 0
-                if not isinstance(meta, dict) or not meta.get("user_id"):
+                if not isinstance(meta, dict) or not isinstance(
+                    meta.get("user_id"), str
+                ):
                     return 0
-                return 1 if meta.get("user_id") == caller_uid else 0
+                stored_uid = meta["user_id"].strip()
+                return 1 if stored_uid and stored_uid == caller_uid else 0
             raise AssertionError(f"Unexpected Lua script passed to eval: {script}")
 
         async def _sadd(key: str, *members: str) -> int:
@@ -1454,6 +1593,18 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             before = len(s)
             s.update(members)
             return len(s) - before
+
+        async def _zrevrange(key: str, start: int, end: int) -> List[str]:
+            items = sorted(
+                redis_zsets.get(key, {}).items(),
+                key=lambda kv: kv[1],
+                reverse=True,
+            )
+            slice_end = None if end == -1 else end + 1
+            return [k for k, _ in items[start:slice_end]]
+
+        async def _mget(*keys: str) -> List[Optional[str]]:
+            return [redis_kv.get(k) for k in keys]
 
         mock_redis = MagicMock()
         mock_redis.lrange = AsyncMock(side_effect=_lrange)
@@ -1465,6 +1616,8 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         mock_redis.set = AsyncMock(side_effect=_set)
         mock_redis.zscore = AsyncMock(side_effect=_zscore)
         mock_redis.zadd = AsyncMock(side_effect=_zadd)
+        mock_redis.zrevrange = AsyncMock(side_effect=_zrevrange)
+        mock_redis.mget = AsyncMock(side_effect=_mget)
         mock_redis.expire = AsyncMock(return_value=1)
         mock_redis.eval = AsyncMock(side_effect=_eval)
 
@@ -1900,8 +2053,169 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 "기존 미리보기",
             )
             self.assertEqual(
+                json.loads(redis_kv["chat:session:meta:zset-ahead-session"])[
+                    "last_active_ts"
+                ],
+                newer_dt.timestamp(),
+            )
+            self.assertEqual(
+                json.loads(redis_kv["chat:session:meta:zset-ahead-session"])[
+                    "last_active_at"
+                ],
+                newer_dt.isoformat(),
+            )
+            self.assertEqual(
                 redis_zsets["chat:user:sessions:user-1"]["zset-ahead-session"],
                 newer_dt.timestamp(),
+            )
+
+            # 17차 리뷰 검증: 첫 메시지 add_message 시 preview 누락 없이 기록
+            self.assertIs(
+                await history_svc.add_message(
+                    "first-msg-preview-session",
+                    "user",
+                    "첫 메시지 미리보기 검증",
+                    turn_id="turn-first-preview",
+                    user_id="user-1",
+                ),
+                True,
+            )
+            first_msg_meta = json.loads(
+                redis_kv["chat:session:meta:first-msg-preview-session"]
+            )
+            self.assertEqual(first_msg_meta["preview"], "첫 메시지 미리보기 검증")
+            self.assertNotIn("ephemeral_claim", first_msg_meta)
+
+            # 17차 리뷰 검증: user_id 없는 기존 메타에 대해 선점 후 타 사용자 RPUSH 차단 및 기존 이름 보존
+            redis_kv["chat:session:meta:unowned-existing-meta"] = json.dumps(
+                {"session_id": "unowned-existing-meta", "name": "기존 세션 제목"}
+            )
+            self.assertIs(
+                await history_svc.add_message(
+                    "unowned-existing-meta",
+                    "user",
+                    "정상 소유자 첫 메시지",
+                    turn_id="turn-unowned-1",
+                    user_id="user-1",
+                ),
+                True,
+            )
+            with self.assertRaises(ValueError):
+                await history_svc.add_message(
+                    "unowned-existing-meta",
+                    "user",
+                    "타 사용자 침투 시도",
+                    turn_id="turn-unowned-attacker",
+                    user_id="user-2",
+                )
+            unowned_hist = redis_lists["chat:history:unowned-existing-meta"]
+            self.assertEqual(len(unowned_hist), 1)
+            self.assertEqual(
+                json.loads(redis_kv["chat:session:meta:unowned-existing-meta"])["name"],
+                "기존 세션 제목",
+            )
+
+            # 17차 리뷰 검증: WRONGTYPE 키 충돌 시 claim/ZSET 부분 쓰기 없이 실패
+            redis_kv["chat:history:dedup:wrongtype-session"] = "not-a-set"
+            with self.assertRaises(Exception):
+                await history_svc.add_message(
+                    "wrongtype-session",
+                    "user",
+                    "실패해야 할 메시지",
+                    turn_id="turn-wt",
+                    user_id="user-1",
+                )
+            self.assertNotIn("chat:session:meta:wrongtype-session", redis_kv)
+            self.assertNotIn(
+                "wrongtype-session", redis_zsets.get("chat:user:sessions:user-1", {})
+            )
+            self.assertNotIn("chat:history:wrongtype-session", redis_lists)
+
+            # 17차 리뷰 검증: last_active_ts가 있어도 last_active_at이 손상되었거나 비숫자 ts면 RPUSH 전 거부
+            redis_kv["chat:session:meta:bad-at-with-ts"] = json.dumps(
+                {
+                    "session_id": "bad-at-with-ts",
+                    "user_id": "user-1",
+                    "last_active_ts": newer_dt.timestamp(),
+                    "last_active_at": "not-an-iso",
+                }
+            )
+            with self.assertRaises(ValueError):
+                await history_svc.add_message(
+                    "bad-at-with-ts", "user", "거부 메시지", user_id="user-1"
+                )
+            self.assertNotIn("chat:history:bad-at-with-ts", redis_lists)
+
+            redis_kv["chat:session:meta:non-numeric-ts"] = json.dumps(
+                {
+                    "session_id": "non-numeric-ts",
+                    "user_id": "user-1",
+                    "last_active_ts": "bad-num",
+                    "last_active_at": newer_dt.isoformat(),
+                }
+            )
+            with self.assertRaises(ValueError):
+                await history_svc._touch_session(
+                    "non-numeric-ts", "user-1", new_preview="fail"
+                )
+
+            # 17차 리뷰 검증: 기존 높은 ZSCORE가 있을 때 add_message 선점이 ZSET 점수를 낮추지 않음
+            redis_zsets.setdefault("chat:user:sessions:user-1", {})[
+                "higher-zscore-claim"
+            ] = newer_dt.timestamp()
+            with patch(
+                "backend.services.chat_history_service._now_utc",
+                return_value=older_dt,
+            ):
+                await history_svc.add_message(
+                    "higher-zscore-claim",
+                    "user",
+                    "이전 시각 청구 메시지",
+                    turn_id="turn-high-z",
+                    user_id="user-1",
+                )
+            self.assertEqual(
+                redis_zsets["chat:user:sessions:user-1"]["higher-zscore-claim"],
+                newer_dt.timestamp(),
+            )
+            high_z_meta = json.loads(redis_kv["chat:session:meta:higher-zscore-claim"])
+            self.assertEqual(high_z_meta["last_active_ts"], newer_dt.timestamp())
+            self.assertEqual(high_z_meta["last_active_at"], newer_dt.isoformat())
+            self.assertEqual(high_z_meta["preview"], "이전 시각 청구 메시지")
+
+            # 17차 리뷰 검증: 공백-only ID 거부 및 앞뒤 공백 ID 정규화 일관성
+            with self.assertRaises(ValueError):
+                await history_svc.register_session("reg-blank-user", "   ")
+            with self.assertRaises(ValueError):
+                await history_svc.register_session("   ", "user-1")
+            with self.assertRaises(ValueError):
+                await history_svc.list_sessions("   ")
+            await history_svc.register_session(
+                "  padded-session-id  ", "  user-pad  ", name="정규화 세션"
+            )
+            self.assertIs(
+                await history_svc.verify_session_owner(
+                    "  padded-session-id  ", "user-pad"
+                ),
+                True,
+            )
+            redis_kv["chat:session:meta:padded-legacy-stored"] = json.dumps(
+                {
+                    "session_id": "padded-legacy-stored",
+                    "user_id": "  user-pad  ",
+                    "name": "레거시 공백 소유자",
+                }
+            )
+            redis_zsets.setdefault("chat:user:sessions:user-pad", {})[
+                "padded-legacy-stored"
+            ] = newer_dt.timestamp()
+            listed_pad = await history_svc.list_sessions("  user-pad  ")
+            listed_sids = {item["session_id"] for item in listed_pad}
+            self.assertIn("padded-session-id", listed_sids)
+            self.assertIn("padded-legacy-stored", listed_sids)
+            self.assertEqual(
+                json.loads(redis_kv["chat:session:meta:padded-session-id"])["user_id"],
+                "user-pad",
             )
 
             # 5-4) _save_chat_history 조기 반환 시 clear_ephemeral_claim 장애가 멱등성 성공(False)을 깨뜨리지 않음
