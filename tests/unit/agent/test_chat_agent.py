@@ -2,11 +2,18 @@ import asyncio
 import copy
 import json
 import re
+import shutil
+import socket
+import subprocess
+import tempfile
 import unittest
+from datetime import datetime, timezone
 from itertools import islice
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import redis.asyncio as aioredis
+import redis.exceptions
 from langchain_core.messages import (  # type: ignore[import, import-untyped, reportMissingImports]
     AIMessage,
     HumanMessage,
@@ -1121,6 +1128,72 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stored_messages[1].turn_id, expected_turn_id)
         self.assertNotEqual(expected_turn_id, other_turn_id)
 
+    async def test_save_chat_history_whitespace_aliases_share_lock_and_turn_id(
+        self,
+    ) -> None:
+        """공백이 포함된 session_id 별칭과 정규 ID가 동일한 턴 락 및 파생 turn_id를 공유하는지 검증."""
+        import uuid
+
+        chat_svc, mock_history_service = self._build_test_chat_service()
+        stored: List[str] = []
+
+        async def _get_turn_commit_state(
+            session_id: str,
+            turn_id: Optional[str] = None,
+            message_id: Optional[str] = None,
+        ):
+            self.assertEqual(session_id, _TEST_SESSION_ID)
+            return (len(stored) >= 1, len(stored) >= 2)
+
+        async def _add_message(
+            session_id: str,
+            role: str,
+            content: str,
+            *,
+            message_id: Optional[str] = None,
+            turn_id: Optional[str] = None,
+            user_id: Optional[str] = None,
+        ) -> bool:
+            self.assertEqual(session_id, _TEST_SESSION_ID)
+            await asyncio.sleep(0.01)
+            stored.append(f"{role}:{turn_id}")
+            return True
+
+        mock_history_service.get_turn_commit_state = AsyncMock(
+            side_effect=_get_turn_commit_state
+        )
+        mock_history_service.add_message = AsyncMock(side_effect=_add_message)
+
+        lock_raw = chat_svc._get_turn_lock(f"  {_TEST_SESSION_ID}  ", "msg-alias-1")
+        lock_clean = chat_svc._get_turn_lock(_TEST_SESSION_ID, "msg-alias-1")
+        self.assertIs(lock_raw, lock_clean)
+
+        r1, r2 = await asyncio.gather(
+            chat_svc._save_chat_history(
+                session_id=f"  {_TEST_SESSION_ID}  ",
+                query="별칭 질의",
+                full_content="별칭 응답",
+                message_id="msg-alias-1",
+                turn_id=None,
+                user_id="user-1",
+            ),
+            chat_svc._save_chat_history(
+                session_id=_TEST_SESSION_ID,
+                query="별칭 질의",
+                full_content="별칭 응답",
+                message_id="msg-alias-1",
+                turn_id=None,
+                user_id="user-1",
+            ),
+        )
+        self.assertEqual(sorted([r1, r2]), [False, True])
+        expected_turn = str(
+            uuid.uuid5(uuid.NAMESPACE_OID, f"{_TEST_SESSION_ID}:msg-alias-1")
+        )
+        self.assertEqual(
+            stored, [f"user:{expected_turn}", f"assistant:{expected_turn}"]
+        )
+
     async def test_chat_history_service_full_history_and_atomic_dedup(self) -> None:
         """ChatHistoryService의 limit 검증, limit=None 전체 조회, 백필 중복방지, ZSET 복구 및 원자적 소유권/삭제를 검증."""
         from backend.services.chat_history_service import (  # type: ignore[import, import-untyped, reportMissingImports]
@@ -1128,6 +1201,8 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             _ATOMIC_CLAIM_SESSION_OWNER_LUA,
             _ATOMIC_CLEANUP_EMPTY_SESSION_LUA,
             _ATOMIC_CLEAR_HISTORY_LUA,
+            _ATOMIC_MIGRATE_LEGACY_SESSION_LUA,
+            _ATOMIC_MIGRATE_LEGACY_USER_ZSET_LUA,
             _ATOMIC_TOUCH_SESSION_LUA,
             _ATOMIC_UPDATE_SESSION_META_LUA,
             ChatHistoryService,
@@ -1139,6 +1214,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         redis_kv: Dict[str, str] = {}
         redis_ttls: Dict[str, Optional[int]] = {}
         redis_zsets: Dict[str, Dict[str, float]] = {}
+        redis_hashes: Dict[str, Dict[str, str]] = {}
 
         def _key_type(key: str) -> str:
             if key in redis_lists:
@@ -1149,7 +1225,12 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 return "string"
             if key in redis_zsets:
                 return "zset"
+            if key in redis_hashes:
+                return "hash"
             return "none"
+
+        def _epoch_to_iso_py(ts: float) -> str:
+            return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
 
         async def _lrange(key: str, start: int, end: int) -> List[str]:
             items = redis_lists.get(key, [])
@@ -1206,9 +1287,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     now_iso,
                     score_str,
                     sid,
-                    py_zscore_str,
-                    py_zscore_iso,
-                ) = args[4:16]
+                ) = args[4:14]
                 if _key_type(hist_key) not in ("none", "list"):
                     return -4
                 if _key_type(dedup_key) not in ("none", "set"):
@@ -1238,6 +1317,8 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                         meta_obj["user_id"] = stored_owner
                     elif "user_id" in meta_obj and meta_obj["user_id"] is None:
                         return -2
+                    ts_val_m = 0.0
+                    iso_val_m = 0.0
                     if (
                         "last_active_ts" in meta_obj
                         and meta_obj["last_active_ts"] is not None
@@ -1247,18 +1328,21 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                             raw_ts, (int, float)
                         ):
                             return -5
-                        existing_meta_score = float(raw_ts)
+                        ts_val_m = float(raw_ts)
                     if (
                         "last_active_at" in meta_obj
                         and meta_obj["last_active_at"] is not None
                     ):
                         raw_at = meta_obj["last_active_at"]
-                        if (
-                            not isinstance(raw_at, str)
-                            or len(raw_at) < 10
-                            or raw_at[4] != "-"
-                        ):
+                        if not isinstance(raw_at, str) or not raw_at.strip():
                             return -5
+                        try:
+                            iso_val_m = datetime.fromisoformat(
+                                raw_at.strip()
+                            ).timestamp()
+                        except ValueError:
+                            return -5
+                    existing_meta_score = max(ts_val_m, iso_val_m)
                 tail_limit = int(tail_limit_str)
                 dedup_exists = dedup_key in redis_sets
                 dedup_set = redis_sets.get(dedup_key, set())
@@ -1300,17 +1384,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     and sid
                 ):
                     score_val = float(score_str)
-                    has_zscore = sid in redis_zsets.get(zset_key, {})
                     existing_zscore = float(redis_zsets.get(zset_key, {}).get(sid, 0.0))
-                    py_zscore = float(py_zscore_str)
-                    if (
-                        has_zscore
-                        and existing_zscore > score_val
-                        and (
-                            abs(existing_zscore - py_zscore) > 1e-6 or not py_zscore_iso
-                        )
-                    ):
-                        return -6
                     claim_score = max(existing_zscore, existing_meta_score, score_val)
                     claim_meta: Dict[str, Any] = (
                         dict(meta_obj)
@@ -1324,20 +1398,12 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     claim_meta.setdefault("session_id", sid)
                     claim_meta.setdefault("created_at", now_iso)
                     claim_meta["user_id"] = expected_user_id
-                    if (
-                        has_zscore
-                        and existing_zscore >= score_val
-                        and existing_zscore >= existing_meta_score
-                        and py_zscore_iso
-                    ):
-                        claim_meta["last_active_at"] = py_zscore_iso
-                        claim_meta["last_active_ts"] = existing_zscore
-                    elif (
-                        score_val > existing_meta_score
-                        or "last_active_ts" not in claim_meta
-                    ):
-                        claim_meta["last_active_at"] = now_iso
-                        claim_meta["last_active_ts"] = score_val
+                    claim_meta["last_active_ts"] = claim_score
+                    claim_meta["last_active_at"] = (
+                        now_iso
+                        if claim_score == score_val and now_iso
+                        else _epoch_to_iso_py(claim_score)
+                    )
                     redis_kv[meta_key] = json.dumps(claim_meta, ensure_ascii=False)
                     redis_ttls[meta_key] = int(ttl_str)
                     redis_zsets.setdefault(zset_key, {})[sid] = claim_score
@@ -1365,10 +1431,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     has_force_name,
                     expected_zset_owner,
                     preserve_existing_fields,
-                    legacy_existing_score_str,
-                    py_zscore_str,
-                    py_zscore_iso,
-                ) = args[3:18]
+                ) = args[3:15]
                 if _key_type(hist_key) not in ("none", "list"):
                     return -4
                 if _key_type(meta_key) not in ("none", "string"):
@@ -1401,27 +1464,26 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 eff_uid = current_owner or uid
                 if eff_uid != expected_zset_owner:
                     return -1
+                ts_val_m = 0.0
+                iso_val_m = 0.0
                 if "last_active_ts" in meta and meta["last_active_ts"] is not None:
                     raw_ts = meta["last_active_ts"]
                     if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
                         return -5
+                    ts_val_m = float(raw_ts)
                 if "last_active_at" in meta and meta["last_active_at"] is not None:
                     raw_at = meta["last_active_at"]
-                    if (
-                        not isinstance(raw_at, str)
-                        or len(raw_at) < 10
-                        or raw_at[4] != "-"
-                    ):
+                    if not isinstance(raw_at, str) or not raw_at.strip():
                         return -5
+                    try:
+                        iso_val_m = datetime.fromisoformat(raw_at.strip()).timestamp()
+                    except ValueError:
+                        return -5
+                meta_score = max(ts_val_m, iso_val_m)
                 was_ephemeral_claim = meta.get("ephemeral_claim") is True
                 meta.pop("ephemeral_claim", None)
                 meta.setdefault("session_id", sid)
                 meta.setdefault("created_at", now_iso)
-                meta_score = float(
-                    meta["last_active_ts"]
-                    if meta.get("last_active_ts") is not None
-                    else float(legacy_existing_score_str)
-                )
                 has_zscore = bool(eff_uid and sid in redis_zsets.get(zset_key, {}))
                 existing_zscore = (
                     float(redis_zsets.get(zset_key, {}).get(sid, 0.0))
@@ -1434,17 +1496,12 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     is_new_meta and not has_zscore
                 ) or score_val > baseline_score
                 max_score = max(baseline_score, score_val)
-                if is_newer:
-                    meta["last_active_at"] = now_iso
-                    meta["last_active_ts"] = score_val
-                elif has_zscore and existing_zscore > meta_score:
-                    py_zscore = float(py_zscore_str)
-                    if abs(existing_zscore - py_zscore) > 1e-6 or not py_zscore_iso:
-                        return -6
-                    meta["last_active_at"] = py_zscore_iso
-                    meta["last_active_ts"] = existing_zscore
-                elif not meta.get("last_active_ts") and baseline_score > 0:
-                    meta["last_active_ts"] = baseline_score
+                meta["last_active_ts"] = max_score
+                meta["last_active_at"] = (
+                    now_iso
+                    if max_score == score_val and now_iso
+                    else _epoch_to_iso_py(max_score)
+                )
                 is_preview_missing = not meta.get("preview")
                 if has_preview == "1":
                     if preserve_existing_fields == "1":
@@ -1561,18 +1618,26 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             if script == _ATOMIC_CLAIM_SESSION_OWNER_LUA:
                 self.assertEqual(numkeys, 2)
                 meta_key, zset_key = args[0], args[1]
-                caller_uid, meta_json, ttl_str, sid, score_str = args[2:7]
+                caller_uid, meta_json, ttl_str, sid, score_str, now_iso = args[2:8]
                 if not caller_uid:
                     return 0
                 if _key_type(meta_key) not in ("none", "string") or _key_type(
                     zset_key
                 ) not in ("none", "zset"):
                     return -4
+                score_val = float(score_str)
+                existing_z = float(redis_zsets.get(zset_key, {}).get(sid, 0.0))
                 existing_raw = redis_kv.get(meta_key)
                 if not existing_raw:
-                    existing_z = float(redis_zsets.get(zset_key, {}).get(sid, 0.0))
-                    claim_score = max(existing_z, float(score_str))
-                    redis_kv[meta_key] = meta_json
+                    claim_score = max(existing_z, score_val)
+                    init_meta = json.loads(meta_json)
+                    init_meta["last_active_ts"] = claim_score
+                    init_meta["last_active_at"] = (
+                        now_iso
+                        if claim_score == score_val and now_iso
+                        else _epoch_to_iso_py(claim_score)
+                    )
+                    redis_kv[meta_key] = json.dumps(init_meta, ensure_ascii=False)
                     redis_ttls[meta_key] = int(ttl_str)
                     redis_zsets.setdefault(zset_key, {})[sid] = claim_score
                     return 1
@@ -1580,12 +1645,71 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     meta = json.loads(existing_raw)
                 except ValueError:
                     return 0
-                if not isinstance(meta, dict) or not isinstance(
-                    meta.get("user_id"), str
-                ):
+                if not isinstance(meta, dict):
+                    return 0
+                if "user_id" not in meta:
+                    claim_score = max(existing_z, score_val)
+                    meta["user_id"] = caller_uid
+                    meta.setdefault("session_id", sid)
+                    meta.setdefault("created_at", now_iso)
+                    meta["last_active_ts"] = claim_score
+                    meta["last_active_at"] = (
+                        now_iso
+                        if claim_score == score_val and now_iso
+                        else _epoch_to_iso_py(claim_score)
+                    )
+                    redis_kv[meta_key] = json.dumps(meta, ensure_ascii=False)
+                    redis_ttls[meta_key] = int(ttl_str)
+                    redis_zsets.setdefault(zset_key, {})[sid] = claim_score
+                    return 1
+                if not isinstance(meta.get("user_id"), str):
                     return 0
                 stored_uid = meta["user_id"].strip()
                 return 1 if stored_uid and stored_uid == caller_uid else 0
+            if script == _ATOMIC_MIGRATE_LEGACY_SESSION_LUA:
+                self.assertEqual(numkeys, 8)
+                (
+                    raw_hist,
+                    clean_hist,
+                    raw_dedup,
+                    clean_dedup,
+                    raw_meta,
+                    clean_meta,
+                    raw_fb,
+                    clean_fb,
+                ) = args[:8]
+                clean_sid, ttl_str = args[8:10]
+                if raw_dedup in redis_sets and clean_dedup not in redis_sets:
+                    redis_sets[clean_dedup] = redis_sets.pop(raw_dedup)
+                if raw_hist in redis_lists and clean_hist not in redis_lists:
+                    redis_lists[clean_hist] = redis_lists.pop(raw_hist)
+                if raw_meta in redis_kv and clean_meta not in redis_kv:
+                    obj = json.loads(redis_kv.pop(raw_meta))
+                    if isinstance(obj, dict):
+                        obj["session_id"] = clean_sid
+                        if (
+                            isinstance(obj.get("user_id"), str)
+                            and obj["user_id"].strip()
+                        ):
+                            obj["user_id"] = obj["user_id"].strip()
+                        redis_kv[clean_meta] = json.dumps(obj, ensure_ascii=False)
+                if raw_fb in redis_hashes and clean_fb not in redis_hashes:
+                    redis_hashes[clean_fb] = redis_hashes.pop(raw_fb)
+                return 1
+            if script == _ATOMIC_MIGRATE_LEGACY_USER_ZSET_LUA:
+                self.assertEqual(numkeys, 2)
+                raw_z, clean_z = args[0], args[1]
+                padded_members: List[str] = []
+                if raw_z in redis_zsets:
+                    entries = redis_zsets.pop(raw_z)
+                    dest = redis_zsets.setdefault(clean_z, {})
+                    for raw_m, sc in entries.items():
+                        clean_m = raw_m.strip()
+                        if clean_m:
+                            dest[clean_m] = max(dest.get(clean_m, 0.0), sc)
+                            if clean_m != raw_m:
+                                padded_members.append(raw_m)
+                return padded_members
             raise AssertionError(f"Unexpected Lua script passed to eval: {script}")
 
         async def _sadd(key: str, *members: str) -> int:
@@ -1606,6 +1730,24 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         async def _mget(*keys: str) -> List[Optional[str]]:
             return [redis_kv.get(k) for k in keys]
 
+        async def _zrem(key: str, *members: str) -> int:
+            z = redis_zsets.get(key, {})
+            removed = 0
+            for m in members:
+                if m in z:
+                    z.pop(m, None)
+                    removed += 1
+            return removed
+
+        async def _hset(key: str, field: str, value: str) -> int:
+            h = redis_hashes.setdefault(key, {})
+            is_new = field not in h
+            h[field] = value
+            return int(is_new)
+
+        async def _hgetall(key: str) -> Dict[str, str]:
+            return dict(redis_hashes.get(key, {}))
+
         mock_redis = MagicMock()
         mock_redis.lrange = AsyncMock(side_effect=_lrange)
         mock_redis.exists = AsyncMock(side_effect=_exists)
@@ -1616,8 +1758,11 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         mock_redis.set = AsyncMock(side_effect=_set)
         mock_redis.zscore = AsyncMock(side_effect=_zscore)
         mock_redis.zadd = AsyncMock(side_effect=_zadd)
+        mock_redis.zrem = AsyncMock(side_effect=_zrem)
         mock_redis.zrevrange = AsyncMock(side_effect=_zrevrange)
         mock_redis.mget = AsyncMock(side_effect=_mget)
+        mock_redis.hset = AsyncMock(side_effect=_hset)
+        mock_redis.hgetall = AsyncMock(side_effect=_hgetall)
         mock_redis.expire = AsyncMock(return_value=1)
         mock_redis.eval = AsyncMock(side_effect=_eval)
 
@@ -1949,8 +2094,6 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             )
 
             # 레거시 메타(last_active_ts 없음, last_active_at만 존재)에 더 오래되거나 동률인 touch가 와도 점수와 preview가 되돌아가지 않음
-            from datetime import datetime, timezone
-
             newer_dt = datetime(2030, 1, 1, 0, 0, 10, tzinfo=timezone.utc)
             older_dt = datetime(2030, 1, 1, 0, 0, 5, tzinfo=timezone.utc)
             redis_kv["chat:session:meta:legacy-ts-session"] = json.dumps(
@@ -2115,21 +2258,63 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 "기존 세션 제목",
             )
 
-            # 17차 리뷰 검증: WRONGTYPE 키 충돌 시 claim/ZSET 부분 쓰기 없이 실패
-            redis_kv["chat:history:dedup:wrongtype-session"] = "not-a-set"
-            with self.assertRaises(Exception):
+            # 17~18차 리뷰 검증: WRONGTYPE 키 충돌(쓰기 후 실패 위치: user_sessions_key, history_key) 시 부분 쓰기 없이 ResponseError("WRONGTYPE") 발생
+            redis_kv["chat:user:sessions:wt-user-zset"] = "not-a-zset"
+            with self.assertRaises(redis.exceptions.ResponseError) as wt_zset_ctx:
                 await history_svc.add_message(
-                    "wrongtype-session",
+                    "wrongtype-zset-session",
                     "user",
                     "실패해야 할 메시지",
-                    turn_id="turn-wt",
+                    turn_id="turn-wt-z",
+                    user_id="wt-user-zset",
+                )
+            self.assertIn("WRONGTYPE", str(wt_zset_ctx.exception))
+            self.assertNotIn("chat:session:meta:wrongtype-zset-session", redis_kv)
+            self.assertNotIn("chat:history:wrongtype-zset-session", redis_lists)
+
+            redis_kv["chat:history:wrongtype-hist-session"] = "not-a-list"
+            with self.assertRaises(redis.exceptions.ResponseError) as wt_hist_ctx:
+                await history_svc.add_message(
+                    "wrongtype-hist-session",
+                    "user",
+                    "실패해야 할 메시지",
+                    turn_id=None,
+                    message_id=None,
                     user_id="user-1",
                 )
-            self.assertNotIn("chat:session:meta:wrongtype-session", redis_kv)
+            self.assertIn("WRONGTYPE", str(wt_hist_ctx.exception))
+            self.assertNotIn("chat:session:meta:wrongtype-hist-session", redis_kv)
             self.assertNotIn(
-                "wrongtype-session", redis_zsets.get("chat:user:sessions:user-1", {})
+                "wrongtype-hist-session",
+                redis_zsets.get("chat:user:sessions:user-1", {}),
             )
-            self.assertNotIn("chat:history:wrongtype-session", redis_lists)
+
+            # 18차 리뷰 검증: feedback save/get session_id 정규화 및 레거시 공백 키 마이그레이션
+            redis_hashes["chat:feedback:  padded-fb-sess  "] = {
+                "m-legacy": json.dumps(
+                    {
+                        "rating": "up",
+                        "text": "과거 공백 세션 피드백",
+                        "timestamp": older_dt.isoformat(),
+                    }
+                )
+            }
+            await history_svc.save_feedback(
+                "  padded-fb-sess  ", "m-new", "down", "정규화 피드백"
+            )
+            fb_list = await history_svc.get_session_feedback("padded-fb-sess", limit=5)
+            fb_ids = {entry["message_id"] for entry in fb_list}
+            self.assertEqual(fb_ids, {"m-legacy", "m-new"})
+            self.assertNotIn("chat:feedback:  padded-fb-sess  ", redis_hashes)
+
+            # 18차 리뷰 검증: Lua 스크립트 회귀 방지 계약 검증 (첫 메시지 preview·엄격 타임스탬프·Unicode 트림·레거시 선점)
+            self.assertRegex(
+                _ATOMIC_TOUCH_SESSION_LUA,
+                r'if\s+has_preview\s*==\s*"1"[\s\S]*is_preview_missing[\s\S]*meta\["preview"\]\s*=\s*new_preview',
+            )
+            self.assertIn("_parse_iso8601_epoch", _ATOMIC_ADD_MESSAGE_LUA)
+            self.assertIn("_epoch_to_iso", _ATOMIC_TOUCH_SESSION_LUA)
+            self.assertIn('meta["user_id"] == nil', _ATOMIC_CLAIM_SESSION_OWNER_LUA)
 
             # 17차 리뷰 검증: last_active_ts가 있어도 last_active_at이 손상되었거나 비숫자 ts면 RPUSH 전 거부
             redis_kv["chat:session:meta:bad-at-with-ts"] = json.dumps(
@@ -2258,6 +2443,383 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 await history_svc.clear_history("contended-session")
             self.assertEqual(mock_redis.eval.await_count, 3)
+
+    async def test_chat_history_service_real_redis_lua_regressions(self) -> None:
+        """실제 redis-server Lua VM으로 preview, WRONGTYPE 가드, 엄격 ISO 검증, 레거시/유니코드/동시 턴 회귀를 검증."""
+        redis_bin = shutil.which("redis-server")
+        if not redis_bin:
+            self.skipTest("redis-server binary is not available in this environment.")
+
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+        except PermissionError:
+            self.skipTest("Localhost socket binding is not permitted in this sandbox.")
+
+        from backend.api.models import (  # type: ignore[import, import-untyped, reportMissingImports]
+            ChatSessionMeta,
+        )
+        from backend.services.chat_history_service import (  # type: ignore[import, import-untyped, reportMissingImports]
+            _ATOMIC_ADD_MESSAGE_LUA,
+            ChatHistoryService,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proc = subprocess.Popen(
+                [
+                    redis_bin,
+                    "--port",
+                    str(port),
+                    "--bind",
+                    "127.0.0.1",
+                    "--save",
+                    "",
+                    "--appendonly",
+                    "no",
+                    "--dir",
+                    tmpdir,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            client = aioredis.Redis(host="127.0.0.1", port=port, decode_responses=True)
+            try:
+                for _ in range(40):
+                    if proc.poll() is not None:
+                        self.skipTest(
+                            "redis-server could not bind socket in this environment."
+                        )
+                    try:
+                        if await client.ping():
+                            break
+                    except PermissionError:
+                        self.skipTest(
+                            "Localhost Redis connection is not permitted in this sandbox."
+                        )
+                    except (redis.exceptions.RedisError, OSError) as conn_err:
+                        if isinstance(
+                            getattr(conn_err, "__cause__", None), PermissionError
+                        ) or "Operation not permitted" in str(conn_err):
+                            self.skipTest(
+                                "Localhost Redis connection is not permitted in this sandbox."
+                            )
+                        await asyncio.sleep(0.05)
+                else:
+                    self.fail("Timed out waiting for temporary redis-server")
+
+                history_svc = ChatHistoryService()
+                with patch(
+                    "backend.services.chat_history_service.redis_client"
+                ) as mock_redis_client:
+                    mock_redis_client.is_connected.return_value = True
+                    mock_redis_client.redis = client
+
+                    # 1) 실제 Lua 첫 메시지 preview 기록 및 ephemeral_claim 제거 검증
+                    self.assertIs(
+                        await history_svc.add_message(
+                            "real-preview-sid",
+                            "user",
+                            "실제 Lua 첫 메시지 미리보기",
+                            turn_id="t-1",
+                            user_id="user-real",
+                        ),
+                        True,
+                    )
+                    meta_raw = await client.get("chat:session:meta:real-preview-sid")
+                    self.assertIsNotNone(meta_raw)
+                    meta_obj = json.loads(str(meta_raw))
+                    self.assertEqual(meta_obj["preview"], "실제 Lua 첫 메시지 미리보기")
+                    self.assertNotIn("ephemeral_claim", meta_obj)
+                    sessions = await history_svc.list_sessions("user-real")
+                    self.assertEqual(len(sessions), 1)
+                    validated_meta = ChatSessionMeta(**sessions[0])
+                    self.assertEqual(
+                        validated_meta.preview, "실제 Lua 첫 메시지 미리보기"
+                    )
+
+                    # 2) 실제 Lua WRONGTYPE 사전 가드 검증 (가드 없으면 SET meta 후 ZADD/RPUSH에서 부분 쓰기 발생)
+                    await client.set("chat:user:sessions:wt-real-user", "not-a-zset")
+                    with self.assertRaises(redis.exceptions.ResponseError) as z_ctx:
+                        await history_svc.add_message(
+                            "wt-real-sid-1",
+                            "user",
+                            "부분쓰기 차단",
+                            turn_id="t-wt-1",
+                            user_id="wt-real-user",
+                        )
+                    self.assertIn("WRONGTYPE", str(z_ctx.exception))
+                    self.assertIsNone(
+                        await client.get("chat:session:meta:wt-real-sid-1")
+                    )
+                    self.assertEqual(await client.llen("chat:history:wt-real-sid-1"), 0)
+
+                    await client.set("chat:history:wt-real-sid-2", "not-a-list")
+                    with self.assertRaises(redis.exceptions.ResponseError) as h_ctx:
+                        await history_svc.add_message(
+                            "wt-real-sid-2",
+                            "user",
+                            "부분쓰기 차단",
+                            turn_id=None,
+                            message_id=None,
+                            user_id="user-real",
+                        )
+                    self.assertIn("WRONGTYPE", str(h_ctx.exception))
+                    self.assertIsNone(
+                        await client.get("chat:session:meta:wt-real-sid-2")
+                    )
+                    self.assertIsNone(
+                        await client.zscore(
+                            "chat:user:sessions:user-real", "wt-real-sid-2"
+                        )
+                    )
+
+                    # 3) 실제 Lua 엄격 ISO-8601 검증: 유효 접두부 + 잘못된 날짜/trailing garbage 직접 Lua 호출로 차단(-5)
+                    for bad_iso in (
+                        "2025-13-01T00:00:00+00:00",
+                        "2025-02-29T00:00:00+00:00",
+                        "2025-01-01T25:00:00+00:00",
+                        "2025-01-01T00:00:00garbage",
+                    ):
+                        await client.set(
+                            "chat:session:meta:bad-lua-iso",
+                            json.dumps(
+                                {
+                                    "session_id": "bad-lua-iso",
+                                    "user_id": "user-real",
+                                    "last_active_at": bad_iso,
+                                }
+                            ),
+                        )
+                        res_code = await client.eval(
+                            _ATOMIC_ADD_MESSAGE_LUA,
+                            4,
+                            "chat:history:bad-lua-iso",
+                            "chat:history:dedup:bad-lua-iso",
+                            "chat:session:meta:bad-lua-iso",
+                            "chat:user:sessions:user-real",
+                            json.dumps({"role": "user", "content": "reject"}),
+                            "3600",
+                            "user",
+                            "t-bad",
+                            "",
+                            "20",
+                            "user-real",
+                            "2026-01-01T00:00:00+00:00",
+                            "1767225600",
+                            "bad-lua-iso",
+                        )
+                        self.assertEqual(int(res_code), -5)
+                        self.assertEqual(
+                            await client.llen("chat:history:bad-lua-iso"), 0
+                        )
+
+                    # 4) verify_session_owner: user_id 없는 레거시 메타 선점 허용 vs null 소유자 거부
+                    await client.set(
+                        "chat:session:meta:legacy-no-owner",
+                        json.dumps(
+                            {
+                                "session_id": "legacy-no-owner",
+                                "name": "레거시 제목",
+                                "last_active_ts": 1700000000.0,
+                            }
+                        ),
+                    )
+                    self.assertIs(
+                        await history_svc.verify_session_owner(
+                            "legacy-no-owner", "user-real"
+                        ),
+                        True,
+                    )
+                    self.assertIs(
+                        await history_svc.verify_session_owner(
+                            "legacy-no-owner", "other-user"
+                        ),
+                        False,
+                    )
+                    claimed_legacy = json.loads(
+                        str(await client.get("chat:session:meta:legacy-no-owner"))
+                    )
+                    claimed_legacy_z = await client.zscore(
+                        "chat:user:sessions:user-real", "legacy-no-owner"
+                    )
+                    self.assertEqual(claimed_legacy["user_id"], "user-real")
+                    self.assertEqual(claimed_legacy["name"], "레거시 제목")
+                    self.assertIsNotNone(claimed_legacy_z)
+                    self.assertAlmostEqual(
+                        claimed_legacy["last_active_ts"],
+                        float(claimed_legacy_z),
+                        places=3,
+                    )
+                    self.assertAlmostEqual(
+                        datetime.fromisoformat(
+                            claimed_legacy["last_active_at"]
+                        ).timestamp(),
+                        claimed_legacy["last_active_ts"],
+                        places=3,
+                    )
+
+                    # 미래 타임스탬프 레거시 메타 선점 시 더 높은 점수를 보존하고 last_active_ts/at/ZSCORE 3자 동기화
+                    future_ts = datetime(
+                        2030, 1, 1, 0, 0, 10, tzinfo=timezone.utc
+                    ).timestamp()
+                    await client.set(
+                        "chat:session:meta:legacy-future-ts",
+                        json.dumps(
+                            {
+                                "session_id": "legacy-future-ts",
+                                "last_active_ts": future_ts,
+                            }
+                        ),
+                    )
+                    self.assertIs(
+                        await history_svc.verify_session_owner(
+                            "legacy-future-ts", "user-real"
+                        ),
+                        True,
+                    )
+                    claimed_future = json.loads(
+                        str(await client.get("chat:session:meta:legacy-future-ts"))
+                    )
+                    self.assertEqual(claimed_future["last_active_ts"], future_ts)
+                    self.assertEqual(
+                        datetime.fromisoformat(
+                            claimed_future["last_active_at"]
+                        ).timestamp(),
+                        future_ts,
+                    )
+                    self.assertEqual(
+                        await client.zscore(
+                            "chat:user:sessions:user-real", "legacy-future-ts"
+                        ),
+                        future_ts,
+                    )
+
+                    await client.set(
+                        "chat:session:meta:legacy-null-owner",
+                        json.dumps(
+                            {"session_id": "legacy-null-owner", "user_id": None}
+                        ),
+                    )
+                    self.assertIs(
+                        await history_svc.verify_session_owner(
+                            "legacy-null-owner", "user-real"
+                        ),
+                        False,
+                    )
+
+                    # 5) 유니코드 공백(NBSP \u00a0, 전각공백 \u3000) 포함 소유자 Lua 검증
+                    unicode_owner = "user-uni"
+                    await client.set(
+                        "chat:session:meta:unicode-owner-sid",
+                        json.dumps(
+                            {
+                                "session_id": "unicode-owner-sid",
+                                "user_id": f"\u00a0\u3000{unicode_owner}\u2003",
+                                "last_active_ts": 1700000000.0,
+                                "last_active_at": "2023-11-14T22:13:20+00:00",
+                            }
+                        ),
+                    )
+                    self.assertIs(
+                        await history_svc.verify_session_owner(
+                            "unicode-owner-sid", f"\u3000{unicode_owner}\u00a0"
+                        ),
+                        True,
+                    )
+                    self.assertIs(
+                        await history_svc.add_message(
+                            "unicode-owner-sid",
+                            "user",
+                            "유니코드 소유자 메시지",
+                            turn_id="t-uni",
+                            user_id=f"\u00a0{unicode_owner}\u3000",
+                        ),
+                        True,
+                    )
+
+                    # 6) 동시 다중 턴 병렬 저장 시 실패 없음 및 ZSCORE/last_active_ts/last_active_at 일치 검증
+                    results = await asyncio.gather(
+                        *[
+                            history_svc.add_message(
+                                "concurrent-real-sid",
+                                "user",
+                                f"동시 메시지 {idx}",
+                                turn_id=f"t-conc-{idx}",
+                                message_id=f"m-conc-{idx}",
+                                user_id="user-conc",
+                            )
+                            for idx in range(10)
+                        ]
+                    )
+                    self.assertEqual(results, [True] * 10)
+                    conc_z = await client.zscore(
+                        "chat:user:sessions:user-conc", "concurrent-real-sid"
+                    )
+                    conc_meta = json.loads(
+                        str(await client.get("chat:session:meta:concurrent-real-sid"))
+                    )
+                    self.assertIsNotNone(conc_z)
+                    self.assertAlmostEqual(
+                        float(conc_z), conc_meta["last_active_ts"], places=3
+                    )
+                    self.assertAlmostEqual(
+                        datetime.fromisoformat(conc_meta["last_active_at"]).timestamp(),
+                        float(conc_z),
+                        places=3,
+                    )
+
+                    # 7) 공백 포함 레거시 키(history/meta/zset/feedback) 마이그레이션 및 정규화 조회 검증
+                    padded_sid = "  legacy-pad-sid  "
+                    padded_uid = "  legacy-pad-user  "
+                    await client.rpush(
+                        f"chat:history:{padded_sid}",
+                        json.dumps({"role": "user", "content": "레거시 공백 대화"}),
+                    )
+                    await client.set(
+                        f"chat:session:meta:{padded_sid}",
+                        json.dumps(
+                            {
+                                "session_id": padded_sid,
+                                "user_id": padded_uid,
+                                "created_at": "2025-01-01T00:00:00+00:00",
+                                "last_active_at": "2025-01-01T00:00:00+00:00",
+                                "last_active_ts": 1735689600.0,
+                            }
+                        ),
+                    )
+                    await client.zadd(
+                        f"chat:user:sessions:{padded_uid}", {padded_sid: 1735689600.0}
+                    )
+                    await client.hset(
+                        f"chat:feedback:{padded_sid}",
+                        "m-pad-1",
+                        json.dumps(
+                            {
+                                "rating": "up",
+                                "text": "레거시 피드백",
+                                "timestamp": "2025-01-01T00:00:00+00:00",
+                            }
+                        ),
+                    )
+                    listed_legacy = await history_svc.list_sessions(padded_uid)
+                    self.assertEqual(len(listed_legacy), 1)
+                    self.assertEqual(listed_legacy[0]["session_id"], "legacy-pad-sid")
+                    self.assertEqual(listed_legacy[0]["user_id"], "legacy-pad-user")
+                    hist_legacy = await history_svc.get_history(padded_sid)
+                    self.assertEqual(
+                        [m.content for m in hist_legacy], ["레거시 공백 대화"]
+                    )
+                    fb_legacy = await history_svc.get_session_feedback(padded_sid)
+                    self.assertEqual([f["message_id"] for f in fb_legacy], ["m-pad-1"])
+            finally:
+                await client.aclose()
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
 
     async def test_chat_stream_endpoint_saves_history_on_done(self) -> None:
         """활성 /api/chat/stream 엔드포인트의 DoneChunk 저장, 소유권 검증(403), 빈 응답 스킵, 저장 실패 ErrorChunk를 검증."""

@@ -445,11 +445,27 @@ Standalone Question:"""
         history: List[ChatMessage] = []
         feedback_history: List[FeedbackEntry] = []
         effective_query = query
+        raw_session_id = session_id
+        clean_session_id = session_id.strip() if isinstance(session_id, str) else ""
 
-        if session_id and session_id.strip():
-            history = await self.chat_history_service.get_history(session_id)
+        if clean_session_id:
+            if (
+                isinstance(raw_session_id, str)
+                and raw_session_id != clean_session_id
+                and callable(
+                    getattr(
+                        type(self.chat_history_service),
+                        "_migrate_legacy_padded_ids",
+                        None,
+                    )
+                )
+            ):
+                await self.chat_history_service._migrate_legacy_padded_ids(
+                    raw_session_id, None
+                )
+            history = await self.chat_history_service.get_history(clean_session_id)
             feedback_history = await self.chat_history_service.get_session_feedback(
-                session_id, limit=3
+                clean_session_id, limit=3
             )
             if history:
                 effective_query = await self._rephrase_query(query, history)
@@ -472,7 +488,7 @@ Standalone Question:"""
         initial_state = {
             "messages": langchain_history,
             "user_id": user_id,
-            "session_id": session_id,
+            "session_id": clean_session_id or session_id,
             "feedback_history": feedback_history,
         }
 
@@ -506,7 +522,9 @@ Standalone Question:"""
 
     def _get_turn_lock(self, session_id: str, lock_id: str) -> asyncio.Lock:
         """동일 세션/턴의 동시 이력 저장·복구를 직렬화하는 per-turn 락을 반환합니다."""
-        key = (session_id, lock_id)
+        clean_session_id = session_id.strip() if isinstance(session_id, str) else ""
+        clean_lock_id = lock_id.strip() if isinstance(lock_id, str) else ""
+        key = (clean_session_id, clean_lock_id)
         lock = self._turn_locks.get(key)
         if lock is None:
             lock = asyncio.Lock()
@@ -558,6 +576,25 @@ Standalone Question:"""
         """
         # 공통 turn_id를 생성하여 user/assistant 메시지를 하나의 턴으로 연결
         # 제공된 값이 없으면 새 UUID를 생성합니다 (하드코딩 없음)
+        raw_session_id = session_id
+        clean_session_id = session_id.strip() if isinstance(session_id, str) else ""
+        effective_session_id = clean_session_id or raw_session_id
+        if (
+            isinstance(raw_session_id, str)
+            and clean_session_id
+            and raw_session_id != clean_session_id
+            and callable(
+                getattr(
+                    type(self.chat_history_service),
+                    "_migrate_legacy_padded_ids",
+                    None,
+                )
+            )
+        ):
+            await self.chat_history_service._migrate_legacy_padded_ids(
+                raw_session_id, user_id
+            )
+
         clean_turn_id = turn_id.strip() if (turn_id and turn_id.strip()) else ""
         clean_message_id = (
             message_id.strip() if (message_id and message_id.strip()) else ""
@@ -565,7 +602,12 @@ Standalone Question:"""
         # turn_id가 없고 message_id만 제공된 재시도에서는 워커 간에도 동일한 turn_id를
         # 파생시켜 user 메시지가 중복 저장되지 않도록 보호합니다.
         effective_turn_id = clean_turn_id or (
-            str(uuid.uuid5(uuid.NAMESPACE_OID, f"{session_id}:{clean_message_id}"))
+            str(
+                uuid.uuid5(
+                    uuid.NAMESPACE_OID,
+                    f"{effective_session_id}:{clean_message_id}",
+                )
+            )
             if clean_message_id
             else str(uuid.uuid4())
         )
@@ -573,29 +615,31 @@ Standalone Question:"""
         effective_message_id = clean_message_id or str(uuid.uuid4())
 
         turn_lock = self._get_turn_lock(
-            session_id,
+            effective_session_id,
             clean_turn_id or clean_message_id or effective_turn_id,
         )
         async with turn_lock:
             user_saved, assistant_saved = await self._inspect_turn_commit_state(
-                session_id,
+                effective_session_id,
                 effective_turn_id,
                 effective_message_id,
             )
             if assistant_saved:
                 try:
-                    await self.chat_history_service.clear_ephemeral_claim(session_id)
+                    await self.chat_history_service.clear_ephemeral_claim(
+                        effective_session_id
+                    )
                 except Exception as cleanup_exc:
                     if is_system_error(cleanup_exc):
                         raise
                     logger.warning(
                         "[IDEMPOTENCY] Best-effort ephemeral_claim cleanup failed for session %s (%s)",
-                        mask_pii_id(session_id),
+                        mask_pii_id(effective_session_id),
                         type(cleanup_exc).__name__,
                     )
                 logger.info(
                     "[IDEMPOTENCY] Chat turn already committed for session %s (turn_id=%s), skipping duplicate save.",
-                    mask_pii_id(session_id),
+                    mask_pii_id(effective_session_id),
                     mask_pii_id(effective_turn_id),
                 )
                 return False
@@ -603,13 +647,13 @@ Standalone Question:"""
             if user_saved:
                 logger.warning(
                     "[IDEMPOTENCY] Incomplete turn detected for session %s (turn_id=%s); repairing missing assistant response.",
-                    mask_pii_id(session_id),
+                    mask_pii_id(effective_session_id),
                     mask_pii_id(effective_turn_id),
                 )
             else:
                 masked_query = self._mask_pii(query)
                 await self.chat_history_service.add_message(
-                    session_id,
+                    effective_session_id,
                     "user",
                     masked_query,
                     turn_id=effective_turn_id,
@@ -618,7 +662,7 @@ Standalone Question:"""
 
             masked_content = self._mask_pii(full_content)
             assistant_added = await self.chat_history_service.add_message(
-                session_id,
+                effective_session_id,
                 "assistant",
                 masked_content,
                 message_id=effective_message_id,
@@ -628,7 +672,7 @@ Standalone Question:"""
             if assistant_added is False:
                 logger.info(
                     "[IDEMPOTENCY] Concurrent assistant write skipped by storage guard for session %s (turn_id=%s).",
-                    mask_pii_id(session_id),
+                    mask_pii_id(effective_session_id),
                     mask_pii_id(effective_turn_id),
                 )
                 return False
@@ -856,7 +900,8 @@ Standalone Question:"""
         user_id: Optional[str] = None,
     ) -> str:
         """스트림 정상 완료 시 대화 이력을 멱등 저장하고 done SSE 이벤트를 반환합니다."""
-        if not (session_id and full_content_list):
+        clean_session_id = session_id.strip() if isinstance(session_id, str) else ""
+        if not (clean_session_id and full_content_list):
             return self._format_sse_event("done")
 
         full_content = "".join(full_content_list)
@@ -866,7 +911,7 @@ Standalone Question:"""
             or str(uuid.uuid4())
         )
         assistant_message_id = (message_id and message_id.strip()) or str(
-            uuid.uuid5(uuid.NAMESPACE_OID, f"{session_id}:{stable_turn_id}")
+            uuid.uuid5(uuid.NAMESPACE_OID, f"{clean_session_id}:{stable_turn_id}")
         )
         await self._save_chat_history(
             session_id,
