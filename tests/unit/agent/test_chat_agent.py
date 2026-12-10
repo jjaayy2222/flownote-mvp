@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from itertools import islice
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import redis.asyncio as aioredis
@@ -1201,10 +1201,17 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             _ATOMIC_CLAIM_SESSION_OWNER_LUA,
             _ATOMIC_CLEANUP_EMPTY_SESSION_LUA,
             _ATOMIC_CLEAR_HISTORY_LUA,
-            _ATOMIC_MIGRATE_LEGACY_SESSION_LUA,
-            _ATOMIC_MIGRATE_LEGACY_USER_ZSET_LUA,
+            _ATOMIC_COMMIT_MIGRATED_HISTORY_LUA,
+            _ATOMIC_COMMIT_USER_ZSET_BATCH_LUA,
+            _ATOMIC_FINALIZE_LEGACY_META_LUA,
+            _ATOMIC_MIGRATE_FEEDBACK_BATCH_LUA,
+            _ATOMIC_MIGRATE_META_CHECK_LUA,
+            _ATOMIC_NORMALIZE_META_OWNER_LUA,
             _ATOMIC_TOUCH_SESSION_LUA,
             _ATOMIC_UPDATE_SESSION_META_LUA,
+            _ATOMIC_ZSET_PROMOTE_MAX_LUA,
+            _MAX_EPOCH_TS,
+            _MIN_EPOCH_TS,
             ChatHistoryService,
         )
 
@@ -1229,8 +1236,13 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 return "hash"
             return "none"
 
-        def _epoch_to_iso_py(ts: float) -> str:
+        def _epoch_to_iso_py(ts: float) -> Optional[str]:
+            if ts < _MIN_EPOCH_TS or ts > _MAX_EPOCH_TS:
+                return None
             return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+        async def _llen(key: str) -> int:
+            return len(redis_lists.get(key, []))
 
         async def _lrange(key: str, start: int, end: int) -> List[str]:
             items = redis_lists.get(key, [])
@@ -1248,14 +1260,32 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 or key in redis_sets
                 or key in redis_kv
                 or key in redis_zsets
+                or key in redis_hashes
             )
 
         async def _sismember(key: str, member: str) -> int:
             return 1 if member in redis_sets.get(key, set()) else 0
 
-        async def _rpush(key: str, value: str) -> int:
-            redis_lists.setdefault(key, []).append(value)
-            return len(redis_lists[key])
+        async def _rpush(key: str, *values: str) -> int:
+            lst = redis_lists.setdefault(key, [])
+            lst.extend(values)
+            return len(lst)
+
+        async def _delete(*keys: str) -> int:
+            removed = 0
+            for k in keys:
+                for store in (
+                    redis_lists,
+                    redis_sets,
+                    redis_kv,
+                    redis_ttls,
+                    redis_zsets,
+                    redis_hashes,
+                ):
+                    if k in store:
+                        store.pop(k, None)
+                        removed += 1
+            return removed
 
         async def _get(key: str) -> Optional[str]:
             return redis_kv.get(key)
@@ -1573,10 +1603,9 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     if (has_preview_key and meta["preview"] is None)
                     else meta.get("preview")
                 )
+                raw_meta_uid = meta.get("user_id")
                 stored_uid = (
-                    meta.get("user_id").strip()
-                    if isinstance(meta.get("user_id"), str)
-                    else ""
+                    raw_meta_uid.strip() if isinstance(raw_meta_uid, str) else ""
                 )
                 if (
                     not stored_uid
@@ -1594,10 +1623,10 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('string.match(raw, "^%s*{")', script)
                 meta_key = args[0]
                 new_name, clear_ephemeral, preserve_ttl, ttl_str = args[1:5]
-                raw = redis_kv.get(meta_key)
-                if not raw:
+                meta_raw_val = redis_kv.get(meta_key)
+                if not meta_raw_val:
                     return 0
-                meta = json.loads(raw)
+                meta = json.loads(meta_raw_val)
                 if not isinstance(meta, dict):
                     return 0
                 if new_name:
@@ -1616,26 +1645,32 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     redis_ttls[meta_key] = int(ttl_str)
                 return 1
             if script == _ATOMIC_CLAIM_SESSION_OWNER_LUA:
-                self.assertEqual(numkeys, 2)
-                meta_key, zset_key = args[0], args[1]
-                caller_uid, meta_json, ttl_str, sid, score_str, now_iso = args[2:8]
+                self.assertEqual(numkeys, 3)
+                meta_key, zset_key, hist_key = args[0], args[1], args[2]
+                caller_uid, meta_json, ttl_str, sid, score_str, now_iso = args[3:9]
                 if not caller_uid:
                     return 0
-                if _key_type(meta_key) not in ("none", "string") or _key_type(
-                    zset_key
-                ) not in ("none", "zset"):
+                if (
+                    _key_type(meta_key) not in ("none", "string")
+                    or _key_type(zset_key) not in ("none", "zset")
+                    or _key_type(hist_key) not in ("none", "list")
+                ):
                     return -4
                 score_val = float(score_str)
+                has_z = sid in redis_zsets.get(zset_key, {})
                 existing_z = float(redis_zsets.get(zset_key, {}).get(sid, 0.0))
                 existing_raw = redis_kv.get(meta_key)
                 if not existing_raw:
+                    if hist_key in redis_lists and not has_z:
+                        return 0
                     claim_score = max(existing_z, score_val)
+                    iso_val = _epoch_to_iso_py(claim_score)
+                    if not iso_val:
+                        return -5
                     init_meta = json.loads(meta_json)
                     init_meta["last_active_ts"] = claim_score
                     init_meta["last_active_at"] = (
-                        now_iso
-                        if claim_score == score_val and now_iso
-                        else _epoch_to_iso_py(claim_score)
+                        now_iso if claim_score == score_val and now_iso else iso_val
                     )
                     redis_kv[meta_key] = json.dumps(init_meta, ensure_ascii=False)
                     redis_ttls[meta_key] = int(ttl_str)
@@ -1648,15 +1683,18 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 if not isinstance(meta, dict):
                     return 0
                 if "user_id" not in meta:
+                    if not has_z:
+                        return 0
                     claim_score = max(existing_z, score_val)
+                    iso_val = _epoch_to_iso_py(claim_score)
+                    if not iso_val:
+                        return -5
                     meta["user_id"] = caller_uid
                     meta.setdefault("session_id", sid)
                     meta.setdefault("created_at", now_iso)
                     meta["last_active_ts"] = claim_score
                     meta["last_active_at"] = (
-                        now_iso
-                        if claim_score == score_val and now_iso
-                        else _epoch_to_iso_py(claim_score)
+                        now_iso if claim_score == score_val and now_iso else iso_val
                     )
                     redis_kv[meta_key] = json.dumps(meta, ensure_ascii=False)
                     redis_ttls[meta_key] = int(ttl_str)
@@ -1666,24 +1704,73 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     return 0
                 stored_uid = meta["user_id"].strip()
                 return 1 if stored_uid and stored_uid == caller_uid else 0
-            if script == _ATOMIC_MIGRATE_LEGACY_SESSION_LUA:
+            if script == _ATOMIC_MIGRATE_META_CHECK_LUA:
                 self.assertEqual(numkeys, 8)
-                (
-                    raw_hist,
-                    clean_hist,
-                    raw_dedup,
-                    clean_dedup,
-                    raw_meta,
-                    clean_meta,
-                    raw_fb,
-                    clean_fb,
-                ) = args[:8]
-                clean_sid, ttl_str = args[8:10]
-                if raw_dedup in redis_sets and clean_dedup not in redis_sets:
-                    redis_sets[clean_dedup] = redis_sets.pop(raw_dedup)
-                if raw_hist in redis_lists and clean_hist not in redis_lists:
-                    redis_lists[clean_hist] = redis_lists.pop(raw_hist)
-                if raw_meta in redis_kv and clean_meta not in redis_kv:
+                raw_meta, clean_meta = args[4], args[5]
+                expected_owner = args[8] if len(args) > 8 else ""
+                raw_val = redis_kv.get(raw_meta)
+                clean_val = redis_kv.get(clean_meta)
+                r_owner = ""
+                c_owner = ""
+                if raw_val:
+                    try:
+                        r_obj = json.loads(raw_val)
+                        if isinstance(r_obj, dict) and isinstance(
+                            r_obj.get("user_id"), str
+                        ):
+                            r_owner = r_obj["user_id"].strip()
+                    except ValueError:
+                        if clean_val:
+                            return -2
+                if clean_val:
+                    try:
+                        c_obj = json.loads(clean_val)
+                        if not isinstance(c_obj, dict):
+                            return -2 if raw_val else 1
+                        if isinstance(c_obj.get("user_id"), str):
+                            c_owner = c_obj["user_id"].strip()
+                    except ValueError:
+                        if raw_val:
+                            return -2
+                if c_owner and r_owner and c_owner != r_owner:
+                    return -7
+                if expected_owner and (
+                    (r_owner and r_owner != expected_owner)
+                    or (c_owner and c_owner != expected_owner)
+                ):
+                    return -7
+                return 1
+            if script == _ATOMIC_COMMIT_MIGRATED_HISTORY_LUA:
+                self.assertEqual(numkeys, 5)
+                raw_hist, clean_hist, temp_hist, raw_dedup, clean_dedup = args[:5]
+                if temp_hist in redis_lists:
+                    redis_lists[clean_hist] = redis_lists.pop(temp_hist)
+                redis_lists.pop(raw_hist, None)
+                redis_sets.pop(raw_dedup, None)
+                redis_sets.pop(clean_dedup, None)
+                return 1
+            if script == _ATOMIC_MIGRATE_FEEDBACK_BATCH_LUA:
+                self.assertEqual(numkeys, 2)
+                raw_fb, clean_fb = args[0], args[1]
+                h_raw = redis_hashes.get(raw_fb, {})
+                h_clean = redis_hashes.setdefault(clean_fb, {})
+                for rf in args[3:]:
+                    val = h_raw.pop(rf, None)
+                    cf = rf.strip()
+                    if val is not None and cf:
+                        h_clean.setdefault(cf, val)
+                if not h_raw:
+                    redis_hashes.pop(raw_fb, None)
+                return 1
+            if script == _ATOMIC_FINALIZE_LEGACY_META_LUA:
+                self.assertEqual(numkeys, 2)
+                raw_meta, clean_meta = args[0], args[1]
+                clean_sid = args[2]
+                raw_val = redis_kv.get(raw_meta)
+                if not raw_val:
+                    return 1
+                clean_val = redis_kv.get(clean_meta)
+                if not clean_val:
                     obj = json.loads(redis_kv.pop(raw_meta))
                     if isinstance(obj, dict):
                         obj["session_id"] = clean_sid
@@ -1693,23 +1780,51 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                         ):
                             obj["user_id"] = obj["user_id"].strip()
                         redis_kv[clean_meta] = json.dumps(obj, ensure_ascii=False)
-                if raw_fb in redis_hashes and clean_fb not in redis_hashes:
-                    redis_hashes[clean_fb] = redis_hashes.pop(raw_fb)
+                else:
+                    c_obj = json.loads(clean_val)
+                    r_obj = json.loads(raw_val)
+                    if not c_obj.get("name") and r_obj.get("name"):
+                        c_obj["name"] = r_obj["name"]
+                    redis_kv[clean_meta] = json.dumps(c_obj, ensure_ascii=False)
+                    redis_kv.pop(raw_meta, None)
                 return 1
-            if script == _ATOMIC_MIGRATE_LEGACY_USER_ZSET_LUA:
+            if script == _ATOMIC_NORMALIZE_META_OWNER_LUA:
+                self.assertEqual(numkeys, 1)
+                meta_key = args[0]
+                expected_owner = args[1]
+                norm_raw = redis_kv.get(meta_key)
+                if norm_raw:
+                    m = json.loads(norm_raw)
+                    if isinstance(m, dict) and isinstance(m.get("user_id"), str):
+                        tr = m["user_id"].strip()
+                        if tr == expected_owner and m["user_id"] != tr:
+                            m["user_id"] = tr
+                            redis_kv[meta_key] = json.dumps(m, ensure_ascii=False)
+                return 1
+            if script == _ATOMIC_COMMIT_USER_ZSET_BATCH_LUA:
                 self.assertEqual(numkeys, 2)
                 raw_z, clean_z = args[0], args[1]
-                padded_members: List[str] = []
-                if raw_z in redis_zsets:
-                    entries = redis_zsets.pop(raw_z)
-                    dest = redis_zsets.setdefault(clean_z, {})
-                    for raw_m, sc in entries.items():
-                        clean_m = raw_m.strip()
-                        if clean_m:
-                            dest[clean_m] = max(dest.get(clean_m, 0.0), sc)
-                            if clean_m != raw_m:
-                                padded_members.append(raw_m)
-                return padded_members
+                src = redis_zsets.get(raw_z, {})
+                dst = redis_zsets.setdefault(clean_z, {})
+                for idx in range(3, len(args), 3):
+                    rm, cm, sc_s = args[idx], args[idx + 1], args[idx + 2]
+                    if cm:
+                        dst[cm] = max(dst.get(cm, 0.0), float(sc_s))
+                    if raw_z != clean_z or rm != cm:
+                        src.pop(rm, None)
+                if not src:
+                    redis_zsets.pop(raw_z, None)
+                return 1
+            if script == _ATOMIC_ZSET_PROMOTE_MAX_LUA:
+                self.assertEqual(numkeys, 1)
+                zset_key = args[0]
+                rm, cm = args[1], args[2]
+                z = redis_zsets.get(zset_key, {})
+                if rm in z:
+                    z[cm] = max(z.get(cm, 0.0), z[rm])
+                    if rm != cm:
+                        z.pop(rm, None)
+                return 1
             raise AssertionError(f"Unexpected Lua script passed to eval: {script}")
 
         async def _sadd(key: str, *members: str) -> int:
@@ -1748,12 +1863,39 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         async def _hgetall(key: str) -> Dict[str, str]:
             return dict(redis_hashes.get(key, {}))
 
+        async def _scan(
+            cursor: int = 0, match: str = "*", count: int = 100
+        ) -> Tuple[int, List[str]]:
+            import fnmatch
+
+            all_keys = (
+                list(redis_lists.keys())
+                + list(redis_sets.keys())
+                + list(redis_kv.keys())
+                + list(redis_zsets.keys())
+                + list(redis_hashes.keys())
+            )
+            matched = [k for k in dict.fromkeys(all_keys) if fnmatch.fnmatch(k, match)]
+            return 0, matched
+
+        async def _hscan(
+            key: str, cursor: int = 0, match: str = "*", count: int = 100
+        ) -> Tuple[int, Dict[str, str]]:
+            return 0, dict(redis_hashes.get(key, {}))
+
+        async def _zscan(
+            key: str, cursor: int = 0, match: str = "*", count: int = 100
+        ) -> Tuple[int, List[Tuple[str, float]]]:
+            return 0, list(redis_zsets.get(key, {}).items())
+
         mock_redis = MagicMock()
+        mock_redis.llen = AsyncMock(side_effect=_llen)
         mock_redis.lrange = AsyncMock(side_effect=_lrange)
         mock_redis.exists = AsyncMock(side_effect=_exists)
         mock_redis.sismember = AsyncMock(side_effect=_sismember)
         mock_redis.sadd = AsyncMock(side_effect=_sadd)
         mock_redis.rpush = AsyncMock(side_effect=_rpush)
+        mock_redis.delete = AsyncMock(side_effect=_delete)
         mock_redis.get = AsyncMock(side_effect=_get)
         mock_redis.set = AsyncMock(side_effect=_set)
         mock_redis.zscore = AsyncMock(side_effect=_zscore)
@@ -1763,6 +1905,9 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         mock_redis.mget = AsyncMock(side_effect=_mget)
         mock_redis.hset = AsyncMock(side_effect=_hset)
         mock_redis.hgetall = AsyncMock(side_effect=_hgetall)
+        mock_redis.scan = AsyncMock(side_effect=_scan)
+        mock_redis.hscan = AsyncMock(side_effect=_hscan)
+        mock_redis.zscan = AsyncMock(side_effect=_zscan)
         mock_redis.expire = AsyncMock(return_value=1)
         mock_redis.eval = AsyncMock(side_effect=_eval)
 
@@ -2483,7 +2628,9 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            client = aioredis.Redis(host="127.0.0.1", port=port, decode_responses=True)
+            client: Any = aioredis.Redis(
+                host="127.0.0.1", port=port, decode_responses=True
+            )
             try:
                 for _ in range(40):
                     if proc.poll() is not None:
@@ -2614,7 +2761,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                             await client.llen("chat:history:bad-lua-iso"), 0
                         )
 
-                    # 4) verify_session_owner: user_id 없는 레거시 메타 선점 허용 vs null 소유자 거부
+                    # 4) verify_session_owner: ZSET 소유권 증명 없는 비소유 레거시 메타 거부 vs ZSET 증명된 소유자 선점 허용
                     await client.set(
                         "chat:session:meta:legacy-no-owner",
                         json.dumps(
@@ -2624,6 +2771,18 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                                 "last_active_ts": 1700000000.0,
                             }
                         ),
+                    )
+                    # 독립 소유권 증명(ZSET 등재) 없는 타 호출자는 비소유 레거시 세션 선점 불가
+                    self.assertIs(
+                        await history_svc.verify_session_owner(
+                            "legacy-no-owner", "attacker-user"
+                        ),
+                        False,
+                    )
+                    # 실제 소유자 ZSET에 등재되어 소유권이 증명된 경우에만 선점·보정 허용
+                    await client.zadd(
+                        "chat:user:sessions:user-real",
+                        {"legacy-no-owner": 1700000000.0},
                     )
                     self.assertIs(
                         await history_svc.verify_session_owner(
@@ -2659,7 +2818,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                         places=3,
                     )
 
-                    # 미래 타임스탬프 레거시 메타 선점 시 더 높은 점수를 보존하고 last_active_ts/at/ZSCORE 3자 동기화
+                    # 미래 타임스탬프 레거시 메타 + ZSET 증명 시 더 높은 점수를 보존하고 3자 동기화
                     future_ts = datetime(
                         2030, 1, 1, 0, 0, 10, tzinfo=timezone.utc
                     ).timestamp()
@@ -2671,6 +2830,10 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                                 "last_active_ts": future_ts,
                             }
                         ),
+                    )
+                    await client.zadd(
+                        "chat:user:sessions:user-real",
+                        {"legacy-future-ts": future_ts},
                     )
                     self.assertIs(
                         await history_svc.verify_session_owner(
@@ -2812,6 +2975,178 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     )
                     fb_legacy = await history_svc.get_session_feedback(padded_sid)
                     self.assertEqual([f["message_id"] for f in fb_legacy], ["m-pad-1"])
+
+                    # 8) 19차 리뷰 검증: 서로 다른 소유자의 패딩/정규 키 공존 시 절대 병합/노출 금지
+                    await client.set(
+                        "chat:session:meta:  iso-owner-sid  ",
+                        json.dumps(
+                            {"session_id": "  iso-owner-sid  ", "user_id": "user-a"}
+                        ),
+                    )
+                    await client.rpush(
+                        "chat:history:  iso-owner-sid  ",
+                        json.dumps({"role": "user", "content": "user-a 비밀 대화"}),
+                    )
+                    await client.hset(
+                        "chat:feedback:  iso-owner-sid  ",
+                        "m-secret",
+                        json.dumps(
+                            {"rating": "up", "timestamp": "2025-01-01T00:00:00+00:00"}
+                        ),
+                    )
+                    await client.set(
+                        "chat:session:meta:iso-owner-sid",
+                        json.dumps(
+                            {"session_id": "iso-owner-sid", "user_id": "user-b"}
+                        ),
+                    )
+                    await client.rpush(
+                        "chat:history:iso-owner-sid",
+                        json.dumps({"role": "user", "content": "user-b 대화"}),
+                    )
+                    hist_b = await history_svc.get_history("iso-owner-sid")
+                    self.assertEqual([m.content for m in hist_b], ["user-b 대화"])
+                    self.assertEqual(
+                        await history_svc.get_session_feedback("iso-owner-sid"), []
+                    )
+                    self.assertIsNotNone(
+                        await client.get("chat:session:meta:  iso-owner-sid  ")
+                    )
+
+                    # 9) 19차 리뷰 검증: clean_meta 손상 시 raw_meta 보존 및 오류 보고
+                    await client.set(
+                        "chat:session:meta:  corrupt-clean-sid  ",
+                        json.dumps(
+                            {
+                                "session_id": "  corrupt-clean-sid  ",
+                                "user_id": "user-real",
+                                "name": "복구 가능 이름",
+                            }
+                        ),
+                    )
+                    await client.set(
+                        "chat:session:meta:corrupt-clean-sid", "{broken-json"
+                    )
+                    with self.assertRaises(ValueError):
+                        await history_svc.add_message(
+                            "  corrupt-clean-sid  ", "user", "실패", user_id="user-real"
+                        )
+                    self.assertIsNotNone(
+                        await client.get("chat:session:meta:  corrupt-clean-sid  ")
+                    )
+
+                    # 10) 19차 리뷰 검증: 배치(>100) 병합·시간순·내부중복제거·dedup재백필·피드백필드정규화·canonical 탐색
+                    raw_large = "  canon-batch-sid  "
+                    for idx in range(0, 120, 2):
+                        ts_iso = f"2025-01-01T00:{idx // 60:02d}:{idx % 60:02d}+00:00"
+                        await client.rpush(
+                            f"chat:history:{raw_large}",
+                            json.dumps(
+                                {
+                                    "role": "user",
+                                    "content": f"msg-{idx}",
+                                    "turn_id": f"turn-{idx}",
+                                    "timestamp": ts_iso,
+                                }
+                            ),
+                        )
+                    # raw 내 자체 중복 메시지 1건 삽입
+                    await client.rpush(
+                        f"chat:history:{raw_large}",
+                        json.dumps(
+                            {
+                                "role": "user",
+                                "content": "msg-0-dup",
+                                "turn_id": "turn-0",
+                                "timestamp": "2025-01-01T00:00:00+00:00",
+                            }
+                        ),
+                    )
+                    for idx in range(1, 120, 2):
+                        ts_iso = f"2025-01-01T00:{idx // 60:02d}:{idx % 60:02d}+00:00"
+                        await client.rpush(
+                            "chat:history:canon-batch-sid",
+                            json.dumps(
+                                {
+                                    "role": "user",
+                                    "content": f"msg-{idx}",
+                                    "turn_id": f"turn-{idx}",
+                                    "timestamp": ts_iso,
+                                }
+                            ),
+                        )
+                    await client.sadd(
+                        "chat:history:dedup:canon-batch-sid", "turn:user:turn-1"
+                    )
+                    await client.hset(
+                        f"chat:feedback:{raw_large}",
+                        "  m-norm-fb  ",
+                        json.dumps(
+                            {"rating": "up", "timestamp": "2025-01-01T00:00:00+00:00"}
+                        ),
+                    )
+                    await client.set(
+                        f"chat:session:meta:{raw_large}",
+                        json.dumps(
+                            {"session_id": raw_large, "user_id": "  user-canon  "}
+                        ),
+                    )
+                    await client.zadd(
+                        "chat:user:sessions:  user-canon  ",
+                        {"canon-batch-sid": 1735689600.0},
+                    )
+
+                    # canonical ID만으로 padded 키/유저/메타 모두 발견·정규화
+                    canon_sessions = await history_svc.list_sessions("user-canon")
+                    self.assertEqual(len(canon_sessions), 1)
+                    self.assertEqual(canon_sessions[0]["session_id"], "canon-batch-sid")
+                    self.assertEqual(canon_sessions[0]["user_id"], "user-canon")
+
+                    merged_hist = await history_svc.get_history(
+                        "canon-batch-sid", limit=None
+                    )
+                    self.assertEqual(len(merged_hist), 120)
+                    self.assertEqual(
+                        [m.content for m in merged_hist[:4]],
+                        ["msg-0", "msg-1", "msg-2", "msg-3"],
+                    )
+
+                    # 20개 초과 이전 메시지(turn-0) 재시도 시에도 중복 차단됨 (dedup 초기화/재백필 검증)
+                    self.assertIs(
+                        await history_svc.add_message(
+                            "canon-batch-sid",
+                            "user",
+                            "dup-retry-0",
+                            turn_id="turn-0",
+                            user_id="user-canon",
+                        ),
+                        False,
+                    )
+                    await history_svc.save_feedback(
+                        "canon-batch-sid", "m-norm-fb", "down", "수정"
+                    )
+                    canon_fbs = await history_svc.get_session_feedback(
+                        "canon-batch-sid", limit=10
+                    )
+                    self.assertEqual(
+                        [f["message_id"] for f in canon_fbs], ["m-norm-fb"]
+                    )
+
+                    # 11) 19차 리뷰 검증: 범위 초과(5자리 연도) epoch 타임스탬프 차단
+                    await client.set(
+                        "chat:session:meta:extreme-ts-sid",
+                        json.dumps(
+                            {
+                                "session_id": "extreme-ts-sid",
+                                "user_id": "user-real",
+                                "last_active_ts": 253402300800.0,
+                            }
+                        ),
+                    )
+                    with self.assertRaises(ValueError):
+                        await history_svc.add_message(
+                            "extreme-ts-sid", "user", "거부", user_id="user-real"
+                        )
             finally:
                 await client.aclose()
                 proc.terminate()
