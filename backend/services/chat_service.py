@@ -901,7 +901,7 @@ Standalone Question:"""
     ) -> str:
         """스트림 정상 완료 시 대화 이력을 멱등 저장하고 done SSE 이벤트를 반환합니다."""
         clean_session_id = session_id.strip() if isinstance(session_id, str) else ""
-        if not (clean_session_id and full_content_list):
+        if not (isinstance(session_id, str) and clean_session_id and full_content_list):
             return self._format_sse_event("done")
 
         full_content = "".join(full_content_list)
