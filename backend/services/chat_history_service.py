@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 # ─────────────────────────────────────────────────────────────
 _HISTORY_PREFIX = "chat:history:"
 _HISTORY_DEDUP_PREFIX = "chat:history:dedup:"
+_RESERVED_SESSION_ID_PREFIXES = ("dedup:",)
 _SESSION_META_PREFIX = "chat:session:meta:"
 _USER_SESSIONS_PREFIX = "chat:user:sessions:"
 _FEEDBACK_PREFIX = "chat:feedback:"
@@ -654,8 +655,6 @@ local gen_key = KEYS[6]
 local session_id = ARGV[1]
 local explicit_user_id = ARGV[2]
 local expected_meta_user_id = ARGV[3]
-local ttl = tonumber(ARGV[4]) or 604800
-local clear_token = ARGV[5] or ""
 
 local t_gen = _key_type(gen_key)
 if t_gen ~= "none" and t_gen ~= "string" then
@@ -663,6 +662,7 @@ if t_gen ~= "none" and t_gen ~= "string" then
 end
 
 local meta_raw = redis.call("GET", meta_key)
+local remove_meta_session = false
 if meta_raw and string.match(meta_raw, "^%s*{") ~= nil then
     local ok, meta = pcall(cjson.decode, meta_raw)
     if ok and type(meta) == "table" and meta[1] == nil and type(meta["user_id"]) == "string" then
@@ -673,24 +673,28 @@ if meta_raw and string.match(meta_raw, "^%s*{") ~= nil then
                 return 0
             end
             if latest_owner == expected_meta_user_id then
-                redis.call("ZREM", meta_zset_key, session_id)
+                remove_meta_session = true
             end
         end
     end
+end
+-- Generation 키는 구버전 INCR clear 스크립트와 계속 호환되어야 한다.
+-- UUID/손상된 값은 정수 카운터로 정규화하고, 카운터를 먼저 갱신해 실패 시
+-- ZSET 삭제 등 부분 변경이 발생하지 않도록 한다.
+local current_generation = redis.call("GET", gen_key)
+if current_generation and not string.match(current_generation, "^%-?%d+$") then
+    redis.call("SET", gen_key, "0")
+end
+redis.call("INCR", gen_key)
+if remove_meta_session then
+    redis.call("ZREM", meta_zset_key, session_id)
 end
 if explicit_user_id ~= "" then
     redis.call("ZREM", explicit_zset_key, session_id)
 end
 
--- 비충돌 UUID 삭제 마커 저장 및 기존 키보다 짧지 않은 보존 TTL 부여 (만료 충돌 방지)
-local marker_ttl = ttl * 2
-for _, k in ipairs({history_key, meta_key, gen_key}) do
-    local k_ttl = redis.call("TTL", k)
-    if k_ttl > marker_ttl then
-        marker_ttl = k_ttl
-    end
-end
-redis.call("SET", gen_key, clear_token, "EX", marker_ttl)
+-- Tombstone은 패딩된 레거시 별칭이 모두 정리될 때까지 보존한다. 해당 별칭은
+-- 별도 키이며 TTL이 없을 수도 있어 canonical 키 TTL만으로 안전한 만료 시점을 계산할 수 없다.
 redis.call("DEL", history_key, dedup_key, meta_key)
 return 1
 """
@@ -931,7 +935,7 @@ local function _has_zset_proof(raw_zset, clean_zset, expected_owner, raw_sid, cl
     return false
 end
 
-local function _verify_migration_ownership(raw_val, clean_val, raw_zset, clean_zset, expected_owner, raw_sid, clean_sid)
+local function _verify_migration_ownership(raw_val, clean_val, raw_zset, clean_zset, expected_owner, raw_sid, clean_sid, allow_missing_zset_proof)
     local r_code, r_obj, r_owner, r_ts = _parse_meta_checked(raw_val)
     if r_code ~= 1 then
         return r_code, nil, nil, "", "", 0, 0
@@ -948,7 +952,8 @@ local function _verify_migration_ownership(raw_val, clean_val, raw_zset, clean_z
         or (c_owner ~= "" and c_owner ~= expected_owner) then
         return -7, nil, nil, "", "", 0, 0
     end
-    if r_owner == "" and not _has_zset_proof(raw_zset, clean_zset, expected_owner, raw_sid, clean_sid) then
+    if r_owner == "" and allow_missing_zset_proof ~= true
+        and not _has_zset_proof(raw_zset, clean_zset, expected_owner, raw_sid, clean_sid) then
         return -7, nil, nil, "", "", 0, 0
     end
     return 1, r_obj, c_obj, r_owner, c_owner, r_ts, c_ts
@@ -985,17 +990,35 @@ local function _hash_digest(hash_key)
     return acc
 end
 
-local function _detect_clear_conflict(gen_key, expected_token, had_meta, had_hist, had_zset, clean_val, clean_hist, clean_zset, clean_sid, expected_owner, synthetic_token, ttl)
+local function _detect_clear_conflict(gen_key, expected_token, had_meta, had_hist, had_zset, clean_val, clean_hist, clean_zset, clean_sid, expected_owner, synthetic_token, ttl, meta_expiry_ms, hist_expiry_ms, zset_expiry_ms)
+    meta_expiry_ms = tonumber(meta_expiry_ms) or -1
+    hist_expiry_ms = tonumber(hist_expiry_ms) or -1
+    zset_expiry_ms = tonumber(zset_expiry_ms) or -1
     local cur_token = redis.call("GET", gen_key) or ""
     if cur_token ~= expected_token then
         return true
     end
-    local older_cleared = (had_meta == "1" and not clean_val)
-        or (had_hist == "1" and redis.call("EXISTS", clean_hist) == 0)
-        or (had_zset == "1" and expected_owner ~= "" and (redis.call("ZSCORE", clean_zset, clean_sid) == false or redis.call("ZSCORE", clean_zset, clean_sid) == nil))
+    local redis_time = redis.call("TIME")
+    local now_ms = tonumber(redis_time[1]) * 1000 + math.floor(tonumber(redis_time[2]) / 1000)
+    local function expired_at(expiry_ms)
+        return expiry_ms > 0 and now_ms >= expiry_ms
+    end
+    local meta_missing = had_meta == "1" and not clean_val
+        and not expired_at(meta_expiry_ms)
+    local hist_missing = had_hist == "1" and redis.call("EXISTS", clean_hist) == 0
+        and not expired_at(hist_expiry_ms)
+    local zset_member_missing = false
+    if had_zset == "1" and expected_owner ~= "" then
+        local score = redis.call("ZSCORE", clean_zset, clean_sid)
+        if score == false or score == nil then
+            local zset_gone = _key_type(clean_zset) == "none"
+            zset_member_missing = not (zset_gone and expired_at(zset_expiry_ms))
+        end
+    end
+    local older_cleared = meta_missing or hist_missing or zset_member_missing
     if older_cleared then
         if cur_token == "" and synthetic_token ~= "" then
-            redis.call("SET", gen_key, synthetic_token, "EX", ttl * 2)
+            redis.call("INCR", gen_key)
         end
         return true
     end
@@ -1117,7 +1140,21 @@ if expected_owner ~= "" then
         had_zset = "1"
     end
 end
-return {1, cur_token, had_meta, had_hist, had_zset}
+local redis_time = redis.call("TIME")
+local now_ms = tonumber(redis_time[1]) * 1000 + math.floor(tonumber(redis_time[2]) / 1000)
+local function expiry_ms(key)
+    local pttl = redis.call("PTTL", key)
+    if pttl == -1 then
+        return -1
+    elseif pttl < 0 then
+        return 0
+    end
+    return now_ms + pttl
+end
+return {
+    1, cur_token, had_meta, had_hist, had_zset,
+    expiry_ms(clean_meta), expiry_ms(clean_hist), expiry_ms(clean_zset)
+}
 """
 )
 
@@ -1143,11 +1180,23 @@ local had_zset = ARGV[6] or "0"
 local synthetic_token = ARGV[7] or ""
 local raw_sid = ARGV[8] or ""
 local clean_sid = ARGV[9] or ""
+local batch_size = tonumber(ARGV[10]) or 100
+local meta_expiry_ms = ARGV[11]
+local hist_expiry_ms = ARGV[12]
+local zset_expiry_ms = ARGV[13]
 
 for _, pair in ipairs({{raw_hist, "list"}, {clean_hist, "list"}, {raw_dedup, "set"}, {clean_dedup, "set"}, {raw_meta, "string"}, {clean_meta, "string"}, {gen_key, "string"}}) do
     local t = _key_type(pair[1])
     if t ~= "none" and t ~= pair[2] then
         return -4
+    end
+end
+if expected_owner ~= "" then
+    for _, zkey in ipairs({raw_zset, clean_zset}) do
+        local tz = _key_type(zkey)
+        if tz ~= "none" and tz ~= "zset" then
+            return -4
+        end
     end
 end
 if redis.call("LLEN", raw_hist) > 0 then
@@ -1161,19 +1210,26 @@ local v_code = _verify_migration_ownership(
 if v_code ~= 1 then
     return v_code
 end
-if _detect_clear_conflict(gen_key, expected_token, had_meta, had_hist, had_zset, clean_val, clean_hist, clean_zset, clean_sid, expected_owner, synthetic_token, ttl) then
+if _detect_clear_conflict(gen_key, expected_token, had_meta, had_hist, had_zset, clean_val, clean_hist, clean_zset, clean_sid, expected_owner, synthetic_token, ttl, meta_expiry_ms, hist_expiry_ms, zset_expiry_ms) then
     redis.call("DEL", raw_dedup)
     return -9
 end
-local members = redis.call("SMEMBERS", raw_dedup)
+-- Copy before removal so a failed SADD cannot lose source members. Repeated
+-- batches are idempotent if SREM fails after some destination writes.
+local members = redis.call("SRANDMEMBER", raw_dedup, batch_size) or {}
 for _, m in ipairs(members) do
     redis.call("SADD", clean_dedup, m)
+end
+if #members > 0 then
+    redis.call("SREM", raw_dedup, unpack(members))
 end
 if redis.call("EXISTS", clean_dedup) == 1 then
     redis.call("EXPIRE", clean_dedup, ttl)
 end
-redis.call("DEL", raw_dedup)
-return 1
+if redis.call("EXISTS", raw_dedup) == 1 then
+    return 1
+end
+return 2
 """
 )
 
@@ -1203,6 +1259,9 @@ local had_meta = ARGV[9] or "0"
 local had_hist = ARGV[10] or "0"
 local had_zset = ARGV[11] or "0"
 local synthetic_token = ARGV[12] or ""
+local meta_expiry_ms = ARGV[13]
+local hist_expiry_ms = ARGV[14]
+local zset_expiry_ms = ARGV[15]
 
 local type_checks = {
     {raw_hist, "list"}, {clean_hist, "list"}, {temp_hist, "list"},
@@ -1230,16 +1289,26 @@ end
 local raw_val = redis.call("GET", raw_meta)
 local clean_val = redis.call("GET", clean_meta)
 local v_code = _verify_migration_ownership(
-    raw_val, clean_val, raw_zset, clean_zset, expected_owner, raw_sid, clean_sid
+    raw_val, clean_val, raw_zset, clean_zset, expected_owner, raw_sid, clean_sid, true
 )
 if v_code ~= 1 then
     redis.call("DEL", temp_hist)
     return v_code
 end
 
-if _detect_clear_conflict(gen_key, expected_token, had_meta, had_hist, had_zset, clean_val, clean_hist, clean_zset, clean_sid, expected_owner, synthetic_token, ttl) then
+if _detect_clear_conflict(gen_key, expected_token, had_meta, had_hist, had_zset, clean_val, clean_hist, clean_zset, clean_sid, expected_owner, synthetic_token, ttl, meta_expiry_ms, hist_expiry_ms, zset_expiry_ms) then
     redis.call("DEL", temp_hist, raw_hist, raw_dedup)
     return -9
+end
+
+-- A still-active migration must retain current ZSET ownership proof. The relaxed
+-- preflight proof above is used only to distinguish a concurrent clear first.
+v_code = _verify_migration_ownership(
+    raw_val, clean_val, raw_zset, clean_zset, expected_owner, raw_sid, clean_sid
+)
+if v_code ~= 1 then
+    redis.call("DEL", temp_hist)
+    return v_code
 end
 
 local cur_raw_digest = _list_digest(raw_hist)
@@ -1280,6 +1349,7 @@ local expected_owner = ARGV[4] or ""
 local raw_sid = ARGV[5] or ""
 local clean_sid = ARGV[6] or ""
 local expect_temp = ARGV[7] or "0"
+local preflight_owner_proof = ARGV[8] == "1"
 
 local type_checks = {
     {raw_fb, "hash"}, {clean_fb, "hash"}, {temp_fb, "hash"},
@@ -1305,7 +1375,7 @@ end
 local raw_val = redis.call("GET", raw_meta)
 local clean_val = redis.call("GET", clean_meta)
 local v_code = _verify_migration_ownership(
-    raw_val, clean_val, raw_zset, clean_zset, expected_owner, raw_sid, clean_sid
+    raw_val, clean_val, raw_zset, clean_zset, expected_owner, raw_sid, clean_sid, preflight_owner_proof
 )
 if v_code ~= 1 then
     redis.call("DEL", temp_fb)
@@ -1354,6 +1424,9 @@ local had_hist = ARGV[7] or "0"
 local had_zset = ARGV[8] or "0"
 local synthetic_token = ARGV[9] or ""
 local force_clear = ARGV[10] or "0"
+local meta_expiry_ms = ARGV[11]
+local hist_expiry_ms = ARGV[12]
+local zset_expiry_ms = ARGV[13]
 
 for _, pair in ipairs({{raw_meta, "string"}, {clean_meta, "string"}, {gen_key, "string"}, {raw_hist, "list"}, {raw_dedup, "set"}, {clean_hist, "list"}}) do
     local tm = _key_type(pair[1])
@@ -1373,19 +1446,27 @@ end
 local raw_val = redis.call("GET", raw_meta)
 local clean_val = redis.call("GET", clean_meta)
 local v_code, r_obj, c_obj, r_owner, c_owner, r_ts, c_ts = _verify_migration_ownership(
-    raw_val, clean_val, raw_zset, clean_zset, expected_owner, raw_sid, clean_sid
+    raw_val, clean_val, raw_zset, clean_zset, expected_owner, raw_sid, clean_sid, true
 )
 if v_code ~= 1 then
     return v_code
 end
 
 local is_cleared = (force_clear == "1") or _detect_clear_conflict(
-    gen_key, expected_token, had_meta, had_hist, had_zset, clean_val, clean_hist, clean_zset, clean_sid, expected_owner, synthetic_token, ttl
+    gen_key, expected_token, had_meta, had_hist, had_zset, clean_val, clean_hist, clean_zset, clean_sid, expected_owner, synthetic_token, ttl,
+    meta_expiry_ms, hist_expiry_ms, zset_expiry_ms
 )
 if is_cleared then
     -- 삭제된 canonical 세션을 복원하지 않고 낡은 raw 메타·히스토리·dedup만 정리 (raw_fb는 보존)
     redis.call("DEL", raw_meta, raw_hist, raw_dedup)
     return -9
+end
+
+v_code, r_obj, c_obj, r_owner, c_owner, r_ts, c_ts = _verify_migration_ownership(
+    raw_val, clean_val, raw_zset, clean_zset, expected_owner, raw_sid, clean_sid
+)
+if v_code ~= 1 then
+    return v_code
 end
 
 if not raw_val then
@@ -1779,9 +1860,13 @@ class ChatHistoryService:
 
     # ── 키 팩토리 ───────────────────────────────────────────────
     def _history_key(self, session_id: str) -> str:
+        if _normalize_id(session_id).startswith(_RESERVED_SESSION_ID_PREFIXES):
+            raise ValueError("session_id uses a reserved storage prefix.")
         return f"{_HISTORY_PREFIX}{session_id}"
 
     def _dedup_key(self, session_id: str) -> str:
+        if _normalize_id(session_id).startswith(_RESERVED_SESSION_ID_PREFIXES):
+            raise ValueError("session_id uses a reserved storage prefix.")
         return f"{_HISTORY_DEDUP_PREFIX}{session_id}"
 
     def _session_meta_key(self, session_id: str) -> str:
@@ -2038,6 +2123,9 @@ class ChatHistoryService:
         had_clean_hist: bool,
         had_clean_zset: bool,
         synthetic_clear_token: str,
+        clean_meta_expiry_ms: int,
+        clean_hist_expiry_ms: int,
+        clean_zset_expiry_ms: int,
     ) -> int:
         """패딩된 레거시 히스토리를 원자 TTL 스테이징 + 전체 내용 다이제스트 CAS로 이관한다."""
         raw_hist = self._history_key(raw_sid)
@@ -2052,38 +2140,51 @@ class ChatHistoryService:
             raw_len = int(await self._redis.llen(raw_hist))
             if raw_len == 0:
                 if await self._redis.exists(raw_dedup):
-                    dedup_res = int(
-                        await self._redis.eval(
-                            _ATOMIC_MIGRATE_EMPTY_HIST_DEDUP_LUA,
-                            9,
-                            raw_hist,
-                            clean_hist,
-                            raw_dedup,
-                            clean_dedup,
-                            raw_meta,
-                            clean_meta,
-                            raw_zset,
-                            clean_zset,
-                            gen_key,
-                            str(self.ttl),
-                            expected_migration_owner,
-                            expected_clear_token,
-                            "1" if had_clean_meta else "0",
-                            "1" if had_clean_hist else "0",
-                            "1" if had_clean_zset else "0",
-                            synthetic_clear_token,
-                            raw_sid,
-                            clean_sid,
+                    retry_dedup = False
+                    while True:
+                        dedup_res = int(
+                            await self._redis.eval(
+                                _ATOMIC_MIGRATE_EMPTY_HIST_DEDUP_LUA,
+                                9,
+                                raw_hist,
+                                clean_hist,
+                                raw_dedup,
+                                clean_dedup,
+                                raw_meta,
+                                clean_meta,
+                                raw_zset,
+                                clean_zset,
+                                gen_key,
+                                str(self.ttl),
+                                expected_migration_owner,
+                                expected_clear_token,
+                                "1" if had_clean_meta else "0",
+                                "1" if had_clean_hist else "0",
+                                "1" if had_clean_zset else "0",
+                                synthetic_clear_token,
+                                raw_sid,
+                                clean_sid,
+                                str(_MIGRATION_BATCH_SIZE),
+                                str(clean_meta_expiry_ms),
+                                str(clean_hist_expiry_ms),
+                                str(clean_zset_expiry_ms),
+                            )
                         )
-                    )
-                    if dedup_res == -8:
+                        if dedup_res == 1:
+                            continue
+                        if dedup_res == 2:
+                            break
+                        if dedup_res == -8:
+                            retry_dedup = True
+                            break
+                        if dedup_res in (-7, -9):
+                            return dedup_res
+                        _raise_for_lua_status(
+                            dedup_res,
+                            wrong_owner_message="History dedup conflict during migration.",
+                        )
+                    if retry_dedup:
                         continue
-                    if dedup_res in (-7, -9):
-                        return dedup_res
-                    _raise_for_lua_status(
-                        dedup_res,
-                        wrong_owner_message="History dedup conflict during migration.",
-                    )
                 return 1
 
             clean_len = int(await self._redis.llen(clean_hist))
@@ -2189,6 +2290,9 @@ class ChatHistoryService:
                         "1" if had_clean_hist else "0",
                         "1" if had_clean_zset else "0",
                         synthetic_clear_token,
+                        str(clean_meta_expiry_ms),
+                        str(clean_hist_expiry_ms),
+                        str(clean_zset_expiry_ms),
                     )
                 )
             except BaseException:
@@ -2282,6 +2386,7 @@ class ChatHistoryService:
                         raw_sid,
                         clean_sid,
                         expect_temp,
+                        "1",
                     )
                 )
             except BaseException:
@@ -2390,6 +2495,9 @@ class ChatHistoryService:
         had_clean_meta = _decode_str(pre_raw[2]) == "1"
         had_clean_hist = _decode_str(pre_raw[3]) == "1"
         had_clean_zset = _decode_str(pre_raw[4]) == "1"
+        clean_meta_expiry_ms = int(_decode_str(pre_raw[5]))
+        clean_hist_expiry_ms = int(_decode_str(pre_raw[6]))
+        clean_zset_expiry_ms = int(_decode_str(pre_raw[7]))
         synthetic_clear_token = f"{_now_utc().timestamp()}:{uuid.uuid4().hex}"
 
         if expected_clear_token:
@@ -2407,6 +2515,9 @@ class ChatHistoryService:
                 had_clean_hist=had_clean_hist,
                 had_clean_zset=had_clean_zset,
                 synthetic_clear_token=synthetic_clear_token,
+                clean_meta_expiry_ms=clean_meta_expiry_ms,
+                clean_hist_expiry_ms=clean_hist_expiry_ms,
+                clean_zset_expiry_ms=clean_zset_expiry_ms,
             )
             if hist_status == -7:
                 return False
@@ -2446,6 +2557,9 @@ class ChatHistoryService:
                 "1" if had_clean_zset else "0",
                 synthetic_clear_token,
                 "1" if (bool(expected_clear_token) or hist_status == -9) else "0",
+                str(clean_meta_expiry_ms),
+                str(clean_hist_expiry_ms),
+                str(clean_zset_expiry_ms),
             )
         )
         if fin_res == -7:
@@ -2602,6 +2716,7 @@ class ChatHistoryService:
         )
         session_aliases: Dict[str, str] = {}
         user_aliases: Dict[str, str] = {}
+        clear_marker_keys: Dict[str, str] = {}
         type_fn = getattr(self._redis, "type", None)
         cursor: Any = 0
         while True:
@@ -2614,6 +2729,11 @@ class ChatHistoryService:
             for raw_key in keys or ():
                 key_str = _decode_str(raw_key)
                 if _STAGING_KEY_RE.match(key_str):
+                    continue
+                if key_str.startswith(_SESSION_CLEAR_GEN_PREFIX):
+                    clean_sid = _normalize_id(key_str[len(_SESSION_CLEAR_GEN_PREFIX) :])
+                    if clean_sid:
+                        clear_marker_keys[clean_sid] = key_str
                     continue
                 if key_str.startswith(_HISTORY_DEDUP_PREFIX):
                     key_type = ""
@@ -2650,6 +2770,7 @@ class ChatHistoryService:
             cursor = next_cursor
 
         migrated_count = 0
+        scanned_alias_ids = {clean_sid for clean_sid in session_aliases.values()}
         for raw_sid, clean_sid in session_aliases.items():
             try:
                 if await self._migrate_single_session_alias(raw_sid, clean_sid):
@@ -2663,6 +2784,26 @@ class ChatHistoryService:
                         {"session_id_hash": mask_pii_id(clean_sid)}
                     ),
                     level="warning",
+                )
+        # Keep tombstones persistent while any padded alias remains. Once a full
+        # scan confirms an alias-free session, retain the generation only for a
+        # bounded grace period rather than keeping session identifiers forever.
+        for clean_sid, marker_key in clear_marker_keys.items():
+            try:
+                marker_value = _decode_str(await self._redis.get(marker_key) or "")
+                if marker_value and not re.fullmatch(r"-?\d+", marker_value):
+                    marker_ttl = int(await self._redis.pttl(marker_key))
+                    await self._redis.set(marker_key, "1")
+                    if marker_ttl > 0:
+                        await self._redis.pexpire(marker_key, marker_ttl)
+                if clean_sid in scanned_alias_ids:
+                    await self._redis.persist(marker_key)
+                else:
+                    await self._redis.expire(marker_key, self.ttl * 2)
+            except (redis.exceptions.RedisError, OSError, TypeError, ValueError):
+                logger.warning(
+                    "Could not normalize or bound retention for a clear marker.",
+                    extra={"session_id_hash": mask_pii_id(clean_sid)},
                 )
 
         for raw_uid, clean_uid in user_aliases.items():
@@ -3427,8 +3568,6 @@ class ChatHistoryService:
                     clean_session_id,
                     explicit_user_id,
                     meta_owner,
-                    str(self.ttl),
-                    f"{_now_utc().timestamp()}:{uuid.uuid4().hex}",
                 )
                 if int(cleared_raw) == 1:
                     break

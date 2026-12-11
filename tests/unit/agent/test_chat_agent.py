@@ -1587,7 +1587,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     meta_zset_key,
                     gen_key,
                 ) = args[:6]
-                sid, explicit_uid, expected_meta_uid, ttl_clr, clear_tok = args[6:11]
+                sid, explicit_uid, expected_meta_uid = args[6:9]
                 meta_raw = redis_kv.get(meta_key)
                 if meta_raw:
                     meta = json.loads(meta_raw)
@@ -1602,8 +1602,12 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                             redis_zsets.get(meta_zset_key, {}).pop(sid, None)
                 if explicit_uid:
                     redis_zsets.get(explicit_zset_key, {}).pop(sid, None)
-                redis_kv[gen_key] = clear_tok
-                redis_ttls[gen_key] = int(ttl_clr) * 2
+                current_generation = redis_kv.get(gen_key, "0")
+                try:
+                    redis_kv[gen_key] = str(int(current_generation) + 1)
+                except ValueError:
+                    redis_kv[gen_key] = "1"
+                redis_ttls[gen_key] = None
                 redis_lists.pop(hist_key, None)
                 redis_sets.pop(dedup_key, None)
                 redis_kv.pop(meta_key, None)
@@ -1761,6 +1765,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 exp_own: str,
                 r_sid: str,
                 c_sid: str,
+                allow_missing_zset_proof: bool = False,
             ) -> int:
                 owners: List[str] = []
                 for mk in (raw_meta_k, clean_meta_k):
@@ -1801,7 +1806,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                         )
                         for sk in (r_sid, c_sid)
                     )
-                    if not has_zp:
+                    if not has_zp and not allow_missing_zset_proof:
                         return -7
                 return 1
 
@@ -1853,8 +1858,8 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 )
                 if older_cleared:
                     if not cur_tok and synth_tok:
-                        redis_kv[gen_k] = synth_tok
-                        redis_ttls[gen_k] = ttl_val * 2
+                        redis_kv[gen_k] = "1"
+                        redis_ttls[gen_k] = None
                     return True
                 return False
 
@@ -1920,6 +1925,9 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                         and clean_sid_arg in redis_zsets.get(clean_zset, {})
                         else "0"
                     ),
+                    -1 if clean_meta in redis_kv else 0,
+                    -1 if clean_hist in redis_lists else 0,
+                    -1 if clean_zset in redis_zsets else 0,
                 ]
             if script == _ATOMIC_MIGRATE_EMPTY_HIST_DEDUP_LUA:
                 self.assertEqual(numkeys, 9)
@@ -1938,6 +1946,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 expected_owner, expected_tok, hm, hh, hz, synth_tok, r_sid, c_sid = (
                     args[10:18]
                 )
+                batch_size = int(args[18])
                 if redis_lists.get(raw_hist):
                     return -8
                 vc = _verify_mig_owner_py(
@@ -1967,10 +1976,14 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 ):
                     redis_sets.pop(raw_dedup, None)
                     return -9
-                members = redis_sets.pop(raw_dedup, set())
-                if members:
-                    redis_sets.setdefault(clean_dedup, set()).update(members)
-                return 1
+                members = redis_sets.get(raw_dedup, set())
+                batch = set(list(members)[:batch_size])
+                members.difference_update(batch)
+                if not members:
+                    redis_sets.pop(raw_dedup, None)
+                if batch:
+                    redis_sets.setdefault(clean_dedup, set()).update(batch)
+                return 1 if raw_dedup in redis_sets else 2
             if script == _ATOMIC_COMMIT_MIGRATED_HISTORY_LUA:
                 self.assertEqual(numkeys, 10)
                 (
@@ -1995,6 +2008,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     expected_owner,
                     r_sid,
                     c_sid,
+                    allow_missing_zset_proof=True,
                 )
                 if vc != 1:
                     redis_lists.pop(temp_hist, None)
@@ -2017,6 +2031,18 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     redis_lists.pop(raw_hist, None)
                     redis_sets.pop(raw_dedup, None)
                     return -9
+                vc = _verify_mig_owner_py(
+                    raw_meta,
+                    clean_meta,
+                    raw_zset,
+                    clean_zset,
+                    expected_owner,
+                    r_sid,
+                    c_sid,
+                )
+                if vc != 1:
+                    redis_lists.pop(temp_hist, None)
+                    return vc
                 if (
                     _list_digest_py(raw_hist) != exp_raw_dig
                     or _list_digest_py(clean_hist) != exp_clean_dig
@@ -2044,14 +2070,18 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 ) = args[:7]
                 exp_raw_dig, exp_clean_dig, _ttl_f, expected_owner = args[7:11]
                 r_sid, c_sid, exp_temp = args[11:14]
-                vc = _verify_mig_owner_py(
-                    raw_meta,
-                    clean_meta,
-                    raw_zset,
-                    clean_zset,
-                    expected_owner,
-                    r_sid,
-                    c_sid,
+                vc = (
+                    1
+                    if len(args) > 14 and args[14] == "1"
+                    else _verify_mig_owner_py(
+                        raw_meta,
+                        clean_meta,
+                        raw_zset,
+                        clean_zset,
+                        expected_owner,
+                        r_sid,
+                        c_sid,
+                    )
                 )
                 if vc != 1:
                     redis_hashes.pop(temp_fb, None)
@@ -4387,6 +4417,29 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                         await client.exists("chat:history:dedup:  dedup-only-sid  "),
                         0,
                     )
+                    # 23차 #5: 대형 dedup 집합도 배치 단위로 이관하고 원본을 비움
+                    await client.set(
+                        "chat:session:meta:  batch-dedup-sid  ",
+                        json.dumps(
+                            {
+                                "session_id": "  batch-dedup-sid  ",
+                                "user_id": "user-batch-dedup",
+                            }
+                        ),
+                    )
+                    await client.sadd(
+                        "chat:history:dedup:  batch-dedup-sid  ",
+                        *(f"message:{idx}" for idx in range(250)),
+                    )
+                    await history_svc.get_history("  batch-dedup-sid  ", limit=None)
+                    self.assertEqual(
+                        await client.scard("chat:history:dedup:batch-dedup-sid"),
+                        250,
+                    )
+                    self.assertEqual(
+                        await client.exists("chat:history:dedup:  batch-dedup-sid  "),
+                        0,
+                    )
                     mig_custom_hist = await history_svc.get_history(
                         "sess:migrating:custom", limit=None
                     )
@@ -4464,9 +4517,8 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     await history_svc.clear_history("c22-later-sid", "user-c22")
                     first_marker = await client.get("chat:session:gen:c22-later-sid")
                     self.assertIsNotNone(first_marker)
-                    self.assertGreater(
-                        await client.ttl("chat:session:gen:c22-later-sid"),
-                        history_svc.ttl,
+                    self.assertEqual(
+                        await client.ttl("chat:session:gen:c22-later-sid"), -1
                     )
                     await history_svc.migrate_legacy_padded_aliases()
                     self.assertEqual(await client.llen("chat:history:c22-later-sid"), 0)
@@ -4482,11 +4534,28 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                         ],
                         ["m-c22-fb"],
                     )
-                    # 마커 만료 후 재삭제 시에도 이전 UUID 토큰과 절대 충돌하지 않음 (#2)
-                    await client.delete("chat:session:gen:c22-later-sid")
+                    await history_svc.migrate_legacy_padded_aliases()
+                    self.assertGreater(
+                        await client.ttl("chat:session:gen:c22-later-sid"),
+                        history_svc.ttl,
+                    )
+                    # 삭제 generation은 정수 카운터라 이전 clear 스크립트와 호환됨 (#1)
                     await history_svc.clear_history("c22-later-sid", "user-c22")
                     second_marker = await client.get("chat:session:gen:c22-later-sid")
-                    self.assertNotEqual(first_marker, second_marker)
+                    self.assertGreater(int(second_marker), int(first_marker))
+
+                    await client.set(
+                        "chat:session:gen:legacy-uuid-marker",
+                        "legacy-uuid-token",
+                        ex=60,
+                    )
+                    await history_svc.migrate_legacy_padded_aliases()
+                    self.assertEqual(
+                        await client.get("chat:session:gen:legacy-uuid-marker"), "1"
+                    )
+                    self.assertGreater(
+                        await client.ttl("chat:session:gen:legacy-uuid-marker"), 0
+                    )
 
                     # 12-21 (22차 #3): 구버전 인스턴스가 gen 키 없이 canonical 키만 직접 삭제해도 최신 이관이 감지·준수
                     await client.set(
@@ -4548,6 +4617,136 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await client.llen("chat:history:old-clear-sid"), 0)
                     self.assertIsNone(
                         await client.get("chat:session:meta:old-clear-sid")
+                    )
+
+                    # 23차 #7: clear가 history commit보다 먼저 ZSET 증명을 제거해도
+                    # preflight 소유권으로 feedback만 이관하고 history는 복원하지 않음.
+                    await client.set(
+                        "chat:session:meta:  feedback-clear-race  ",
+                        json.dumps({"session_id": "  feedback-clear-race  "}),
+                    )
+                    await client.rpush(
+                        "chat:history:  feedback-clear-race  ",
+                        json.dumps({"role": "user", "content": "clear race"}),
+                    )
+                    await client.hset(
+                        "chat:feedback:  feedback-clear-race  ",
+                        "m-feedback-race",
+                        json.dumps(
+                            {"rating": "up", "timestamp": "2025-01-01T00:00:00+00:00"}
+                        ),
+                    )
+                    await client.zadd(
+                        "chat:user:sessions:user-feedback-race",
+                        {"feedback-clear-race": 1700000000.0},
+                    )
+                    orig_eval_fcr = client.eval
+                    cleared_fcr = False
+
+                    async def _eval_clear_before_history_commit(
+                        script: str, numkeys: int, *args: Any
+                    ) -> Any:
+                        nonlocal cleared_fcr
+                        result = await orig_eval_fcr(script, numkeys, *args)
+                        if (
+                            not cleared_fcr
+                            and script == _ATOMIC_STAGE_LIST_CHUNK_LUA
+                            and str(args[0]).startswith(
+                                "chat:history:feedback-clear-race:migrating:"
+                            )
+                        ):
+                            cleared_fcr = True
+                            await client.zrem(
+                                "chat:user:sessions:user-feedback-race",
+                                "feedback-clear-race",
+                            )
+                            await client.delete(
+                                "chat:history:feedback-clear-race",
+                                "chat:session:meta:feedback-clear-race",
+                            )
+                            await client.incr("chat:session:gen:feedback-clear-race")
+                        return result
+
+                    client.eval = _eval_clear_before_history_commit
+                    await history_svc._migrate_single_session_alias(
+                        "  feedback-clear-race  ",
+                        "feedback-clear-race",
+                        expected_owner="user-feedback-race",
+                    )
+                    client.eval = orig_eval_fcr
+                    self.assertTrue(cleared_fcr)
+                    self.assertEqual(
+                        await client.llen("chat:history:feedback-clear-race"), 0
+                    )
+                    self.assertEqual(
+                        await client.hlen("chat:feedback:feedback-clear-race"), 1
+                    )
+
+                    # 23차 #4: canonical TTL 만료는 구버전 clear로 오인하지 않고 raw history 보존
+                    await client.set(
+                        "chat:session:meta:  expiring-alias-sid  ",
+                        json.dumps(
+                            {
+                                "session_id": "  expiring-alias-sid  ",
+                                "user_id": "user-expiry",
+                            }
+                        ),
+                    )
+                    await client.rpush(
+                        "chat:history:  expiring-alias-sid  ",
+                        json.dumps({"role": "user", "content": "expired canonical"}),
+                    )
+                    await client.set(
+                        "chat:session:meta:expiring-alias-sid",
+                        json.dumps(
+                            {
+                                "session_id": "expiring-alias-sid",
+                                "user_id": "user-expiry",
+                            }
+                        ),
+                        px=100,
+                    )
+                    await client.rpush(
+                        "chat:history:expiring-alias-sid",
+                        json.dumps({"role": "user", "content": "expired old row"}),
+                    )
+                    await client.pexpire("chat:history:expiring-alias-sid", 100)
+                    await client.zadd(
+                        "chat:user:sessions:user-expiry",
+                        {"expiring-alias-sid": 1700000000.0},
+                    )
+                    orig_eval_exp = client.eval
+                    expired_during_migration = False
+
+                    async def _eval_expire_canonical_during_migration(
+                        script: str, numkeys: int, *args: Any
+                    ) -> Any:
+                        nonlocal expired_during_migration
+                        if (
+                            not expired_during_migration
+                            and script == _ATOMIC_STAGE_LIST_CHUNK_LUA
+                            and str(args[0]).startswith(
+                                "chat:history:expiring-alias-sid:migrating:"
+                            )
+                        ):
+                            expired_during_migration = True
+                            await asyncio.sleep(0.15)
+                        return await orig_eval_exp(script, numkeys, *args)
+
+                    client.eval = _eval_expire_canonical_during_migration
+                    await history_svc._migrate_single_session_alias(
+                        "  expiring-alias-sid  ",
+                        "expiring-alias-sid",
+                        expected_owner="user-expiry",
+                    )
+                    client.eval = orig_eval_exp
+                    self.assertTrue(expired_during_migration)
+                    migrated_expiry_history = await history_svc.get_history(
+                        "expiring-alias-sid", limit=None
+                    )
+                    self.assertIn(
+                        "expired canonical",
+                        [message.content for message in migrated_expiry_history],
                     )
 
                     # 12-22 (22차 #6): temp_fb가 스테이징 후 만료/삭제되어도 raw_fb를 삭제하지 않고 재시도로 복구
@@ -4620,7 +4819,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                         ["ZSET 증명 읽기 성공", "ZSET 질문"],
                     )
 
-                    # 12-24 (22차 #9): 'dedup:'으로 시작하는 패딩 세션 ID도 Redis TYPE 기반으로 정상 분류·이관
+                    # 23차 #8: dedup 네임스페이스와 충돌하는 세션은 이관하지 않고 원본을 보존
                     await client.set(
                         "chat:session:meta:dedup:prefixed-sid  ",
                         json.dumps(
@@ -4634,12 +4833,12 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                         "chat:history:dedup:prefixed-sid  ",
                         json.dumps({"role": "user", "content": "dedup 접두 세션"}),
                     )
-                    d9_migrated = await history_svc.migrate_legacy_padded_aliases()
-                    self.assertGreaterEqual(d9_migrated, 1)
-                    d9_hist = await history_svc.get_history(
-                        "dedup:prefixed-sid", limit=None
+                    await history_svc.migrate_legacy_padded_aliases()
+                    self.assertEqual(
+                        await client.llen("chat:history:dedup:prefixed-sid  "), 1
                     )
-                    self.assertEqual([m.content for m in d9_hist], ["dedup 접두 세션"])
+                    with self.assertRaises(ValueError):
+                        await history_svc.get_history("dedup:prefixed-sid", limit=None)
             finally:
                 await client.aclose()
                 proc.terminate()
