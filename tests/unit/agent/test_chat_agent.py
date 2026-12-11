@@ -3046,6 +3046,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         )
         from backend.services.chat_history_service import (  # type: ignore[import, import-untyped, reportMissingImports]
             _ATOMIC_ADD_MESSAGE_LUA,
+            _ATOMIC_CLEAR_HISTORY_LUA,
             _ATOMIC_COMMIT_MIGRATED_FEEDBACK_LUA,
             _ATOMIC_COMMIT_USER_ZSET_BATCH_LUA,
             _ATOMIC_FINALIZE_LEGACY_META_LUA,
@@ -4305,6 +4306,199 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                         await client.llen("chat:history:clear-wrongtype-sid"), 1
                     )
                     await client.delete("chat:user:sessions:user-wrongtype")
+
+                    # Counter overflow during migration must leave a durable clear tombstone.
+                    overflow_race_sid = "overflow-race-sid"
+                    overflow_race_raw_sid = f"  {overflow_race_sid}  "
+                    await client.set(
+                        f"chat:session:meta:{overflow_race_raw_sid}",
+                        json.dumps(
+                            {
+                                "session_id": overflow_race_raw_sid,
+                                "user_id": "user-overflow-race",
+                            }
+                        ),
+                    )
+                    await client.rpush(
+                        f"chat:history:{overflow_race_raw_sid}",
+                        json.dumps({"role": "user", "content": "legacy row"}),
+                    )
+                    await client.set(
+                        f"chat:session:meta:{overflow_race_sid}",
+                        json.dumps(
+                            {
+                                "session_id": overflow_race_sid,
+                                "user_id": "user-overflow-race",
+                            }
+                        ),
+                    )
+                    await client.zadd(
+                        "chat:user:sessions:user-overflow-race",
+                        {overflow_race_sid: 1700000000.0},
+                    )
+                    await client.rpush(
+                        f"chat:history:{overflow_race_sid}",
+                        json.dumps({"role": "user", "content": "canonical row"}),
+                    )
+                    original_eval_overflow = client.eval
+                    overflow_cleared_during_migration = False
+
+                    async def _eval_overflow_clear_during_migration(
+                        script: str, numkeys: int, *args: Any
+                    ) -> Any:
+                        nonlocal overflow_cleared_during_migration
+                        result = await original_eval_overflow(script, numkeys, *args)
+                        if (
+                            not overflow_cleared_during_migration
+                            and script == _ATOMIC_STAGE_LIST_CHUNK_LUA
+                            and str(args[0]).startswith(
+                                f"chat:history:{overflow_race_sid}:migrating:"
+                            )
+                        ):
+                            overflow_cleared_during_migration = True
+                            client.eval = original_eval_overflow
+                            await client.set(
+                                f"chat:session:gen:{overflow_race_sid}",
+                                "9223372036854775808",
+                            )
+                            await original_eval_overflow(
+                                _ATOMIC_CLEAR_HISTORY_LUA,
+                                7,
+                                f"chat:history:{overflow_race_sid}",
+                                f"chat:history:dedup:{overflow_race_sid}",
+                                f"chat:session:meta:{overflow_race_sid}",
+                                "chat:user:sessions:__none__",
+                                "chat:user:sessions:user-overflow-race",
+                                f"chat:session:gen:{overflow_race_sid}",
+                                f"chat:session:clear-compat:{overflow_race_sid}",
+                                overflow_race_sid,
+                                "",
+                                "user-overflow-race",
+                            )
+                        return result
+
+                    client.eval = _eval_overflow_clear_during_migration
+                    await history_svc._migrate_single_session_alias(
+                        overflow_race_raw_sid,
+                        overflow_race_sid,
+                        expected_owner="user-overflow-race",
+                    )
+                    client.eval = original_eval_overflow
+                    self.assertTrue(overflow_cleared_during_migration)
+                    self.assertEqual(
+                        await client.get(
+                            f"chat:session:clear-compat:{overflow_race_sid}"
+                        ),
+                        "counter-reset",
+                    )
+                    self.assertEqual(
+                        await client.ttl(
+                            f"chat:session:clear-compat:{overflow_race_sid}"
+                        ),
+                        -1,
+                    )
+                    self.assertEqual(
+                        await client.exists(f"chat:history:{overflow_race_raw_sid}"),
+                        0,
+                    )
+
+                    # A clear after an expired preflight deadline is still detected
+                    # when the writer records its generation change.
+                    expiry_race_sid = "extended-expiry-clear-race"
+                    expiry_race_raw_sid = f"  {expiry_race_sid}  "
+                    expiry_race_user = "user-extended-expiry"
+                    expiry_race_zset = f"chat:user:sessions:{expiry_race_user}"
+                    await client.set(
+                        f"chat:session:meta:{expiry_race_raw_sid}",
+                        json.dumps(
+                            {
+                                "session_id": expiry_race_raw_sid,
+                                "user_id": expiry_race_user,
+                            }
+                        ),
+                    )
+                    await client.rpush(
+                        f"chat:history:{expiry_race_raw_sid}",
+                        json.dumps({"role": "user", "content": "legacy row"}),
+                    )
+                    await client.set(
+                        f"chat:session:meta:{expiry_race_sid}",
+                        json.dumps(
+                            {
+                                "session_id": expiry_race_sid,
+                                "user_id": expiry_race_user,
+                            }
+                        ),
+                        px=100,
+                    )
+                    await client.rpush(
+                        f"chat:history:{expiry_race_sid}",
+                        json.dumps({"role": "user", "content": "canonical row"}),
+                    )
+                    await client.pexpire(f"chat:history:{expiry_race_sid}", 100)
+                    await client.zadd(expiry_race_zset, {expiry_race_sid: 1700000000.0})
+                    await client.pexpire(expiry_race_zset, 100)
+                    original_eval_expiry_race = client.eval
+                    cleared_expiry_race = False
+
+                    async def _eval_clear_after_expiry_deadline(
+                        script: str, numkeys: int, *args: Any
+                    ) -> Any:
+                        nonlocal cleared_expiry_race
+                        result = await original_eval_expiry_race(script, numkeys, *args)
+                        if (
+                            not cleared_expiry_race
+                            and script == _ATOMIC_STAGE_LIST_CHUNK_LUA
+                            and str(args[0]).startswith(
+                                f"chat:history:{expiry_race_sid}:migrating:"
+                            )
+                        ):
+                            cleared_expiry_race = True
+                            client.eval = original_eval_expiry_race
+                            await asyncio.sleep(0.15)
+                            await client.set(
+                                f"chat:session:meta:{expiry_race_sid}",
+                                json.dumps(
+                                    {
+                                        "session_id": expiry_race_sid,
+                                        "user_id": expiry_race_user,
+                                    }
+                                ),
+                                ex=10,
+                            )
+                            await client.rpush(
+                                f"chat:history:{expiry_race_sid}",
+                                json.dumps({"role": "user", "content": "extended row"}),
+                            )
+                            await client.expire(f"chat:history:{expiry_race_sid}", 10)
+                            await client.zadd(
+                                expiry_race_zset,
+                                {expiry_race_sid: 1700000001.0},
+                            )
+                            await client.expire(expiry_race_zset, 10)
+                            await client.incr(f"chat:session:gen:{expiry_race_sid}")
+                            await client.delete(
+                                f"chat:session:meta:{expiry_race_sid}",
+                                f"chat:history:{expiry_race_sid}",
+                            )
+                            await client.zrem(expiry_race_zset, expiry_race_sid)
+                        return result
+
+                    client.eval = _eval_clear_after_expiry_deadline
+                    await history_svc._migrate_single_session_alias(
+                        expiry_race_raw_sid,
+                        expiry_race_sid,
+                        expected_owner=expiry_race_user,
+                    )
+                    client.eval = original_eval_expiry_race
+                    self.assertTrue(cleared_expiry_race)
+                    self.assertEqual(
+                        await client.llen(f"chat:history:{expiry_race_sid}"), 0
+                    )
+                    self.assertEqual(
+                        await client.exists(f"chat:history:{expiry_race_raw_sid}"),
+                        0,
+                    )
 
                     # signed int64 초과 generation도 안전하게 정규화하고 clear를 완료한다.
                     await client.set(

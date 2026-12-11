@@ -729,7 +729,9 @@ if current_generation and not string.match(current_generation, "^%-?%d+$") then
 end
 local incremented = redis.pcall("INCR", gen_key)
 if type(incremented) == "table" and incremented.err then
-    redis.call("DEL", compat_key)
+    -- Preserve an unmistakable epoch-change marker so an in-flight migration
+    -- cannot mistake the reset counter for an earlier generation with the same value.
+    redis.call("SET", compat_key, "counter-reset")
     redis.call("SET", gen_key, "0")
     incremented = redis.pcall("INCR", gen_key)
 end
@@ -1047,12 +1049,15 @@ local function _detect_clear_conflict(gen_key, compat_key, expected_token, had_m
     hist_expiry_ms = tonumber(hist_expiry_ms) or -1
     zset_expiry_ms = tonumber(zset_expiry_ms) or -1
     local cur_token = redis.call("GET", gen_key) or ""
+    local compat_type = _key_type(compat_key)
+    if compat_type ~= "none" and compat_type ~= "string" then
+        return true
+    end
+    local compat_value = redis.call("GET", compat_key) or ""
+    if compat_value == "counter-reset" then
+        return true
+    end
     if cur_token ~= expected_token then
-        local compat_type = _key_type(compat_key)
-        if compat_type ~= "none" and compat_type ~= "string" then
-            return true
-        end
-        local compat_value = redis.call("GET", compat_key) or ""
         if compat_value ~= (expected_token .. "|" .. cur_token) then
             return true
         end
@@ -2863,9 +2868,8 @@ class ChatHistoryService:
                     ),
                     level="warning",
                 )
-        # Keep tombstones persistent while any padded alias remains. Once a full
-        # scan confirms an alias-free session, retain the generation only for a
-        # bounded grace period rather than keeping session identifiers forever.
+        # SCAN is weakly consistent and older writers may still create aliases;
+        # retain tombstones persistently so missed aliases cannot be restored.
         for clean_sid, marker_key in clear_marker_keys.items():
             try:
                 marker_value = _decode_str(await self._redis.get(marker_key) or "")
