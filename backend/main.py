@@ -55,7 +55,11 @@ logging.getLogger().addHandler(DiscordAlertHandler())
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 
-from backend.services.scheduler_service import shutdown_scheduler, start_scheduler
+from backend.services.scheduler_service import (
+    run_legacy_padded_alias_migration,
+    shutdown_scheduler,
+    start_scheduler,
+)
 
 
 @asynccontextmanager
@@ -81,7 +85,10 @@ async def lifespan(app: FastAPI):
     logger.info("Starting up: Initializing WebSocket Manager & Redis...")
     await manager.initialize()
 
-    # 스케줄러(Golden Dataset 수집 등) 시작
+    # 기동 시 패딩된 레거시 세션 키를 정규 키로 사전 이관 (정식 ID 요청 가용성 보장)
+    await run_legacy_padded_alias_migration()
+
+    # 스케줄러(Golden Dataset 수집 및 주기적 레거시 별칭 정리 등) 시작
     start_scheduler()
 
     yield

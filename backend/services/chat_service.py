@@ -460,9 +460,13 @@ Standalone Question:"""
                     )
                 )
             ):
-                await self.chat_history_service._migrate_legacy_padded_ids(
-                    raw_session_id, None
+                migrated_ok = (
+                    await self.chat_history_service._migrate_legacy_padded_ids(
+                        raw_session_id, None
+                    )
                 )
+                if migrated_ok is False:
+                    raise ValueError("Session owner mismatch during migration.")
             history = await self.chat_history_service.get_history(clean_session_id)
             feedback_history = await self.chat_history_service.get_session_feedback(
                 clean_session_id, limit=3
@@ -591,9 +595,11 @@ Standalone Question:"""
                 )
             )
         ):
-            await self.chat_history_service._migrate_legacy_padded_ids(
+            migrated_ok = await self.chat_history_service._migrate_legacy_padded_ids(
                 raw_session_id, user_id
             )
+            if migrated_ok is False:
+                raise ValueError("Session owner mismatch during migration.")
 
         clean_turn_id = turn_id.strip() if (turn_id and turn_id.strip()) else ""
         clean_message_id = (
