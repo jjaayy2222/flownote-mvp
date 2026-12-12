@@ -1,10 +1,12 @@
 # backend/services/chat_history_service.py
 
 import contextlib
+import hashlib
 import inspect
 import json
 import logging
 import math
+import re
 import uuid
 from datetime import datetime, timezone
 from json import JSONDecodeError
@@ -33,6 +35,8 @@ _HISTORY_DEDUP_PREFIX = "chat:history:dedup:"
 _SESSION_META_PREFIX = "chat:session:meta:"
 _USER_SESSIONS_PREFIX = "chat:user:sessions:"
 _FEEDBACK_PREFIX = "chat:feedback:"
+_SESSION_CLEAR_GEN_PREFIX = "chat:session:gen:"
+_STAGING_KEY_RE = re.compile(r"^chat:(?:history|feedback):.+:migrating:[0-9a-f]{32}$")
 
 # 외부 서비스(예: golden_dataset_service)에서 임포트 가능한 공개 상수.
 # 단일 진실 공급원(SSOT): 피드백 키 프리픽스는 이 값에서만 변경하세요.
@@ -646,9 +650,16 @@ local dedup_key = KEYS[2]
 local meta_key = KEYS[3]
 local explicit_zset_key = KEYS[4]
 local meta_zset_key = KEYS[5]
+local gen_key = KEYS[6]
 local session_id = ARGV[1]
 local explicit_user_id = ARGV[2]
 local expected_meta_user_id = ARGV[3]
+local ttl = tonumber(ARGV[4]) or 604800
+
+local t_gen = _key_type(gen_key)
+if t_gen ~= "none" and t_gen ~= "string" then
+    return -4
+end
 
 local meta_raw = redis.call("GET", meta_key)
 if meta_raw and string.match(meta_raw, "^%s*{") ~= nil then
@@ -670,6 +681,8 @@ if explicit_user_id ~= "" then
     redis.call("ZREM", explicit_zset_key, session_id)
 end
 
+redis.call("INCR", gen_key)
+redis.call("EXPIRE", gen_key, ttl)
 redis.call("DEL", history_key, dedup_key, meta_key)
 return 1
 """
@@ -857,9 +870,158 @@ return 1
 """
 )
 
-# 레거시 마이그레이션 사전 검증 Lua: 복사·삭제 전에 키 타입·손상 여부·독립 소유권 증명을 O(1)로 확인
-_ATOMIC_MIGRATE_META_CHECK_LUA = (
+# 마이그레이션 Lua 스크립트가 공유하는 소유권·ZSET 증명·리스트/해시 내용 다이제스트 검증 헬퍼
+_LUA_MIGRATION_HELPERS = (
     _LUA_COMMON_HELPERS
+    + """
+local function _parse_meta_checked(meta_val)
+    if not meta_val then
+        return 1, nil, "", 0
+    end
+    if string.match(meta_val, "^%s*{") == nil then
+        return -2, nil, "", 0
+    end
+    local ok_m, m_obj = pcall(cjson.decode, meta_val)
+    if not ok_m or type(m_obj) ~= "table" or m_obj[1] ~= nil then
+        return -2, nil, "", 0
+    end
+    local ts_val = _validate_meta_ts_lua(m_obj)
+    if not ts_val then
+        return -5, nil, "", 0
+    end
+    local owner = ""
+    if m_obj["user_id"] ~= nil then
+        if type(m_obj["user_id"]) ~= "string" then
+            return -2, nil, "", 0
+        end
+        owner = _trim(m_obj["user_id"])
+        if owner == "" then
+            return -2, nil, "", 0
+        end
+    end
+    return 1, m_obj, owner, ts_val
+end
+
+local function _has_zset_proof(raw_zset, clean_zset, expected_owner, raw_sid, clean_sid)
+    if expected_owner == "" then
+        return false
+    end
+    if raw_sid ~= "" then
+        local z1 = redis.call("ZSCORE", raw_zset, raw_sid)
+        local z2 = redis.call("ZSCORE", clean_zset, raw_sid)
+        if (z1 ~= false and z1 ~= nil) or (z2 ~= false and z2 ~= nil) then
+            return true
+        end
+    end
+    if clean_sid ~= "" then
+        local z3 = redis.call("ZSCORE", raw_zset, clean_sid)
+        local z4 = redis.call("ZSCORE", clean_zset, clean_sid)
+        if (z3 ~= false and z3 ~= nil) or (z4 ~= false and z4 ~= nil) then
+            return true
+        end
+    end
+    return false
+end
+
+local function _verify_migration_ownership(raw_val, clean_val, raw_zset, clean_zset, expected_owner, raw_sid, clean_sid)
+    local r_code, r_obj, r_owner, r_ts = _parse_meta_checked(raw_val)
+    if r_code ~= 1 then
+        return r_code, nil, nil, "", "", 0, 0
+    end
+    local c_code, c_obj, c_owner, c_ts = _parse_meta_checked(clean_val)
+    if c_code ~= 1 then
+        return c_code, nil, nil, "", "", 0, 0
+    end
+    if expected_owner == "" then
+        return -7, nil, nil, "", "", 0, 0
+    end
+    if (c_owner ~= "" and r_owner ~= "" and c_owner ~= r_owner)
+        or (r_owner ~= "" and r_owner ~= expected_owner)
+        or (c_owner ~= "" and c_owner ~= expected_owner) then
+        return -7, nil, nil, "", "", 0, 0
+    end
+    if r_owner == "" and not _has_zset_proof(raw_zset, clean_zset, expected_owner, raw_sid, clean_sid) then
+        return -7, nil, nil, "", "", 0, 0
+    end
+    return 1, r_obj, c_obj, r_owner, c_owner, r_ts, c_ts
+end
+
+local function _list_digest(list_key)
+    local len = redis.call("LLEN", list_key)
+    if len == 0 then
+        return "0:"
+    end
+    local items = redis.call("LRANGE", list_key, 0, -1)
+    local acc = tostring(len)
+    for _, v in ipairs(items) do
+        acc = redis.sha1hex(acc .. "\\0" .. v)
+    end
+    return acc
+end
+
+local function _hash_digest(hash_key)
+    local raw_flat = redis.call("HGETALL", hash_key)
+    local count = #raw_flat / 2
+    if count == 0 then
+        return "0:"
+    end
+    local pairs_list = {}
+    for i = 1, #raw_flat, 2 do
+        table.insert(pairs_list, {k = raw_flat[i], v = raw_flat[i + 1]})
+    end
+    table.sort(pairs_list, function(a, b) return a.k < b.k end)
+    local acc = tostring(count)
+    for _, p in ipairs(pairs_list) do
+        acc = redis.sha1hex(acc .. "\\0" .. p.k .. "\\0" .. p.v)
+    end
+    return acc
+end
+"""
+)
+
+# 스테이징 임시 리스트 청크 적재 + TTL 설정을 단일 Lua 호출로 원자 실행 (TTL 누락 고아 키 방지)
+_ATOMIC_STAGE_LIST_CHUNK_LUA = (
+    _LUA_COMMON_HELPERS
+    + """
+local temp_key = KEYS[1]
+local ttl = tonumber(ARGV[1])
+local t = _key_type(temp_key)
+if t ~= "none" and t ~= "list" then
+    return -4
+end
+for i = 2, #ARGV do
+    redis.call("RPUSH", temp_key, ARGV[i])
+end
+if redis.call("EXISTS", temp_key) == 1 then
+    redis.call("EXPIRE", temp_key, ttl)
+end
+return 1
+"""
+)
+
+# 스테이징 임시 해시 청크 적재 + TTL 설정을 단일 Lua 호출로 원자 실행
+_ATOMIC_STAGE_HASH_CHUNK_LUA = (
+    _LUA_COMMON_HELPERS
+    + """
+local temp_key = KEYS[1]
+local ttl = tonumber(ARGV[1])
+local t = _key_type(temp_key)
+if t ~= "none" and t ~= "hash" then
+    return -4
+end
+for i = 2, #ARGV, 2 do
+    redis.call("HSET", temp_key, ARGV[i], ARGV[i + 1])
+end
+if redis.call("EXISTS", temp_key) == 1 then
+    redis.call("EXPIRE", temp_key, ttl)
+end
+return 1
+"""
+)
+
+# 레거시 마이그레이션 사전 검증 Lua: 손상 메타·소유권·ZSET 증명 확인 후 현재 clear 세대 번호(+1) 반환
+_ATOMIC_MIGRATE_META_CHECK_LUA = (
+    _LUA_MIGRATION_HELPERS
     + """
 local raw_hist = KEYS[1]
 local clean_hist = KEYS[2]
@@ -871,6 +1033,7 @@ local raw_fb = KEYS[7]
 local clean_fb = KEYS[8]
 local raw_zset = KEYS[9]
 local clean_zset = KEYS[10]
+local gen_key = KEYS[11]
 local expected_owner = ARGV[1] or ""
 local raw_sid = ARGV[2] or ""
 local clean_sid = ARGV[3] or ""
@@ -880,6 +1043,7 @@ local checks = {
     {raw_dedup, "set"}, {clean_dedup, "set"},
     {raw_meta, "string"}, {clean_meta, "string"},
     {raw_fb, "hash"}, {clean_fb, "hash"},
+    {gen_key, "string"},
 }
 for _, pair in ipairs(checks) do
     local t = _key_type(pair[1])
@@ -897,100 +1061,35 @@ if expected_owner ~= "" then
 end
 
 local raw_val = redis.call("GET", raw_meta)
-local clean_val = redis.call("GET", clean_meta)
+local r_code = _parse_meta_checked(raw_val)
+if r_code ~= 1 then
+    return r_code
+end
+
 local has_raw_data = (raw_val ~= false and raw_val ~= nil)
     or (redis.call("EXISTS", raw_hist) == 1)
     or (redis.call("EXISTS", raw_fb) == 1)
     or (redis.call("EXISTS", raw_dedup) == 1)
-
-local r_owner = ""
-local c_owner = ""
-
-if raw_val then
-    local ok_r, r_obj = pcall(cjson.decode, raw_val)
-    local r_valid_shape = ok_r and string.match(raw_val, "^%s*{") ~= nil and type(r_obj) == "table" and r_obj[1] == nil
-    if not r_valid_shape then
-        return -2
-    end
-    if not _validate_meta_ts_lua(r_obj) then
-        return -5
-    end
-    if r_obj["user_id"] ~= nil then
-        if type(r_obj["user_id"]) ~= "string" then
-            return -2
-        end
-        r_owner = _trim(r_obj["user_id"])
-        if r_owner == "" then
-            return -2
-        end
-    end
-end
-
 if not has_raw_data then
     return 0
 end
 
-if clean_val then
-    local ok_c, c_obj = pcall(cjson.decode, clean_val)
-    local c_valid_shape = ok_c and string.match(clean_val, "^%s*{") ~= nil and type(c_obj) == "table" and c_obj[1] == nil
-    if not c_valid_shape then
-        return -2
-    end
-    if not _validate_meta_ts_lua(c_obj) then
-        return -5
-    end
-    if c_obj["user_id"] ~= nil then
-        if type(c_obj["user_id"]) ~= "string" then
-            return -2
-        end
-        c_owner = _trim(c_obj["user_id"])
-        if c_owner == "" then
-            return -2
-        end
-    end
+local clean_val = redis.call("GET", clean_meta)
+local v_code = _verify_migration_ownership(
+    raw_val, clean_val, raw_zset, clean_zset, expected_owner, raw_sid, clean_sid
+)
+if v_code ~= 1 then
+    return v_code
 end
 
-if c_owner ~= "" and r_owner ~= "" and c_owner ~= r_owner then
-    return -7
-end
-if expected_owner ~= "" and r_owner ~= "" and r_owner ~= expected_owner then
-    return -7
-end
-if expected_owner ~= "" and c_owner ~= "" and c_owner ~= expected_owner then
-    return -7
-end
-
--- 레거시 메타에 소유자가 없으면 호출자의 ZSET에 등재된 독립 소유권 증명이 있는 경우에만 이관 허용
-if r_owner == "" then
-    local has_zset_proof = false
-    if expected_owner ~= "" then
-        if raw_sid ~= "" then
-            local z1 = redis.call("ZSCORE", raw_zset, raw_sid)
-            local z2 = redis.call("ZSCORE", clean_zset, raw_sid)
-            if (z1 ~= false and z1 ~= nil) or (z2 ~= false and z2 ~= nil) then
-                has_zset_proof = true
-            end
-        end
-        if not has_zset_proof and clean_sid ~= "" then
-            local z3 = redis.call("ZSCORE", raw_zset, clean_sid)
-            local z4 = redis.call("ZSCORE", clean_zset, clean_sid)
-            if (z3 ~= false and z3 ~= nil) or (z4 ~= false and z4 ~= nil) then
-                has_zset_proof = true
-            end
-        end
-    end
-    if not has_zset_proof then
-        return -7
-    end
-end
-
-return 1
+local cur_gen = tonumber(redis.call("GET", gen_key) or "0") or 0
+return cur_gen + 1
 """
 )
 
-# 배치로 구축된 temp_hist 커밋 시 소유권 재검증 + 정확한 LLEN CAS 검사로 삭제·동시추가·순서 역전 원천 차단
+# 스테이징된 temp_hist 커밋 시 소유권·ZSET증명·clear세대·전체 리스트 다이제스트(내용+길이) 원자 검증
 _ATOMIC_COMMIT_MIGRATED_HISTORY_LUA = (
-    _LUA_COMMON_HELPERS
+    _LUA_MIGRATION_HELPERS
     + """
 local raw_hist = KEYS[1]
 local clean_hist = KEYS[2]
@@ -999,15 +1098,22 @@ local raw_dedup = KEYS[4]
 local clean_dedup = KEYS[5]
 local raw_meta = KEYS[6]
 local clean_meta = KEYS[7]
-local expected_raw_len = tonumber(ARGV[1]) or 0
-local expected_clean_len = tonumber(ARGV[2]) or 0
+local raw_zset = KEYS[8]
+local clean_zset = KEYS[9]
+local gen_key = KEYS[10]
+local expected_raw_digest = ARGV[1] or ""
+local expected_clean_digest = ARGV[2] or ""
 local ttl = tonumber(ARGV[3])
 local expected_owner = ARGV[4] or ""
+local expected_gen = tonumber(ARGV[5]) or 0
+local raw_sid = ARGV[6] or ""
+local clean_sid = ARGV[7] or ""
 
 local type_checks = {
     {raw_hist, "list"}, {clean_hist, "list"}, {temp_hist, "list"},
     {raw_dedup, "set"}, {clean_dedup, "set"},
     {raw_meta, "string"}, {clean_meta, "string"},
+    {gen_key, "string"},
 }
 for _, pair in ipairs(type_checks) do
     local t = _key_type(pair[1])
@@ -1016,42 +1122,35 @@ for _, pair in ipairs(type_checks) do
         return -4
     end
 end
-
-local function _extract_meta_owner(meta_val)
-    if not meta_val then
-        return true, ""
+if expected_owner ~= "" then
+    for _, zkey in ipairs({raw_zset, clean_zset}) do
+        local tz = _key_type(zkey)
+        if tz ~= "none" and tz ~= "zset" then
+            redis.call("DEL", temp_hist)
+            return -4
+        end
     end
-    local ok_m, m_obj = pcall(cjson.decode, meta_val)
-    if not ok_m or string.match(meta_val, "^%s*{") == nil or type(m_obj) ~= "table" or m_obj[1] ~= nil then
-        return false, ""
-    end
-    if m_obj["user_id"] == nil then
-        return true, ""
-    end
-    if type(m_obj["user_id"]) ~= "string" then
-        return false, ""
-    end
-    local owner = _trim(m_obj["user_id"])
-    if owner == "" then
-        return false, ""
-    end
-    return true, owner
 end
 
-local ok_r, r_owner = _extract_meta_owner(redis.call("GET", raw_meta))
-local ok_c, c_owner = _extract_meta_owner(redis.call("GET", clean_meta))
-if not ok_r or not ok_c then
+local raw_val = redis.call("GET", raw_meta)
+local clean_val = redis.call("GET", clean_meta)
+local v_code = _verify_migration_ownership(
+    raw_val, clean_val, raw_zset, clean_zset, expected_owner, raw_sid, clean_sid
+)
+if v_code ~= 1 then
     redis.call("DEL", temp_hist)
-    return -2
-end
-if expected_owner == "" or (r_owner ~= "" and r_owner ~= expected_owner) or (c_owner ~= "" and c_owner ~= expected_owner) or (c_owner ~= "" and r_owner ~= "" and c_owner ~= r_owner) then
-    redis.call("DEL", temp_hist)
-    return -7
+    return v_code
 end
 
-local cur_raw_len = redis.call("LLEN", raw_hist)
-local cur_clean_len = redis.call("LLEN", clean_hist)
-if cur_raw_len ~= expected_raw_len or cur_clean_len ~= expected_clean_len then
+local cur_gen = tonumber(redis.call("GET", gen_key) or "0") or 0
+if cur_gen ~= expected_gen then
+    redis.call("DEL", temp_hist, raw_hist, raw_dedup)
+    return -9
+end
+
+local cur_raw_digest = _list_digest(raw_hist)
+local cur_clean_digest = _list_digest(clean_hist)
+if cur_raw_digest ~= expected_raw_digest or cur_clean_digest ~= expected_clean_digest then
     redis.call("DEL", temp_hist)
     return -8
 end
@@ -1065,146 +1164,142 @@ return 1
 """
 )
 
-# 레거시 피드백 해시 필드를 배치 단위로 정규화(_trim)해 clean_fb로 이관 (매 배치마다 메타 소유권 원자 재검증)
-_ATOMIC_MIGRATE_FEEDBACK_BATCH_LUA = (
-    _LUA_COMMON_HELPERS
+# 스테이징된 temp_fb 커밋 시 소유권·ZSET증명·clear세대·전체 해시 다이제스트를 검증해 부분 노출 없는 단일 원자 교체 수행
+_ATOMIC_COMMIT_MIGRATED_FEEDBACK_LUA = (
+    _LUA_MIGRATION_HELPERS
     + """
 local raw_fb = KEYS[1]
 local clean_fb = KEYS[2]
-local raw_meta = KEYS[3]
-local clean_meta = KEYS[4]
-local ttl = tonumber(ARGV[1])
-local expected_owner = ARGV[2] or ""
+local temp_fb = KEYS[3]
+local raw_meta = KEYS[4]
+local clean_meta = KEYS[5]
+local raw_zset = KEYS[6]
+local clean_zset = KEYS[7]
+local gen_key = KEYS[8]
+local expected_raw_digest = ARGV[1] or ""
+local expected_clean_digest = ARGV[2] or ""
+local ttl = tonumber(ARGV[3])
+local expected_owner = ARGV[4] or ""
+local expected_gen = tonumber(ARGV[5]) or 0
+local raw_sid = ARGV[6] or ""
+local clean_sid = ARGV[7] or ""
 
-local t_raw = _key_type(raw_fb)
-if t_raw ~= "none" and t_raw ~= "hash" then
-    return -4
-end
-local t_clean = _key_type(clean_fb)
-if t_clean ~= "none" and t_clean ~= "hash" then
-    return -4
-end
-for _, mkey in ipairs({raw_meta, clean_meta}) do
-    local tm = _key_type(mkey)
-    if tm ~= "none" and tm ~= "string" then
+local type_checks = {
+    {raw_fb, "hash"}, {clean_fb, "hash"}, {temp_fb, "hash"},
+    {raw_meta, "string"}, {clean_meta, "string"},
+    {gen_key, "string"},
+}
+for _, pair in ipairs(type_checks) do
+    local t = _key_type(pair[1])
+    if t ~= "none" and t ~= pair[2] then
+        redis.call("DEL", temp_fb)
         return -4
     end
 end
-
-local function _extract_fb_owner(meta_val)
-    if not meta_val then
-        return true, ""
-    end
-    local ok_m, m_obj = pcall(cjson.decode, meta_val)
-    if not ok_m or string.match(meta_val, "^%s*{") == nil or type(m_obj) ~= "table" or m_obj[1] ~= nil then
-        return false, ""
-    end
-    if m_obj["user_id"] == nil then
-        return true, ""
-    end
-    if type(m_obj["user_id"]) ~= "string" then
-        return false, ""
-    end
-    local owner = _trim(m_obj["user_id"])
-    if owner == "" then
-        return false, ""
-    end
-    return true, owner
-end
-
-local ok_r, r_owner = _extract_fb_owner(redis.call("GET", raw_meta))
-local ok_c, c_owner = _extract_fb_owner(redis.call("GET", clean_meta))
-if not ok_r or not ok_c then
-    return -2
-end
-if expected_owner == "" or (r_owner ~= "" and r_owner ~= expected_owner) or (c_owner ~= "" and c_owner ~= expected_owner) or (c_owner ~= "" and r_owner ~= "" and c_owner ~= r_owner) then
-    return -7
-end
-
-for i = 3, #ARGV do
-    local raw_field = ARGV[i]
-    local raw_val = redis.call("HGET", raw_fb, raw_field)
-    if raw_val then
-        local clean_field = _trim(raw_field)
-        if clean_field ~= "" then
-            local cur_clean_val = redis.call("HGET", clean_fb, clean_field)
-            if not cur_clean_val then
-                redis.call("HSET", clean_fb, clean_field, raw_val)
-            else
-                local r_ts = 0
-                local c_ts = 0
-                local ok_rv, r_obj = pcall(cjson.decode, raw_val)
-                local ok_cv, c_obj = pcall(cjson.decode, cur_clean_val)
-                if ok_rv and type(r_obj) == "table" and type(r_obj["timestamp"]) == "string" then
-                    r_ts = _parse_iso8601_epoch(r_obj["timestamp"]) or 0
-                end
-                if ok_cv and type(c_obj) == "table" and type(c_obj["timestamp"]) == "string" then
-                    c_ts = _parse_iso8601_epoch(c_obj["timestamp"]) or 0
-                end
-                if r_ts > c_ts then
-                    redis.call("HSET", clean_fb, clean_field, raw_val)
-                end
-            end
+if expected_owner ~= "" then
+    for _, zkey in ipairs({raw_zset, clean_zset}) do
+        local tz = _key_type(zkey)
+        if tz ~= "none" and tz ~= "zset" then
+            redis.call("DEL", temp_fb)
+            return -4
         end
-    end
-    redis.call("HDEL", raw_fb, raw_field)
-end
-
-if redis.call("EXISTS", clean_fb) == 1 then
-    redis.call("EXPIRE", clean_fb, ttl)
-end
-return 1
-"""
-)
-
-# 데이터 이관 완료 후 최종 단계에서 메타데이터를 엄격 검증·병합하고 raw_meta를 제거 (손상 메타 복사 금지)
-_ATOMIC_FINALIZE_LEGACY_META_LUA = (
-    _LUA_COMMON_HELPERS
-    + """
-local raw_meta = KEYS[1]
-local clean_meta = KEYS[2]
-local clean_sid = ARGV[1]
-local ttl = tonumber(ARGV[2])
-local expected_owner = ARGV[3] or ""
-
-for _, mkey in ipairs({raw_meta, clean_meta}) do
-    local tm = _key_type(mkey)
-    if tm ~= "none" and tm ~= "string" then
-        return -4
     end
 end
 
 local raw_val = redis.call("GET", raw_meta)
-if not raw_val then
+local clean_val = redis.call("GET", clean_meta)
+local v_code = _verify_migration_ownership(
+    raw_val, clean_val, raw_zset, clean_zset, expected_owner, raw_sid, clean_sid
+)
+if v_code ~= 1 then
+    redis.call("DEL", temp_fb)
+    return v_code
+end
+
+local cur_gen = tonumber(redis.call("GET", gen_key) or "0") or 0
+if cur_gen ~= expected_gen then
+    redis.call("DEL", temp_fb, raw_fb)
+    return -9
+end
+
+local cur_raw_digest = _hash_digest(raw_fb)
+local cur_clean_digest = _hash_digest(clean_fb)
+if cur_raw_digest ~= expected_raw_digest or cur_clean_digest ~= expected_clean_digest then
+    redis.call("DEL", temp_fb)
+    return -8
+end
+
+if redis.call("EXISTS", temp_fb) == 1 then
+    redis.call("RENAME", temp_fb, clean_fb)
+    redis.call("EXPIRE", clean_fb, ttl)
+end
+redis.call("DEL", raw_fb)
+return 1
+"""
+)
+
+# 데이터 이관 완료 후 최종 단계에서 소유권·ZSET증명·clear세대를 재확인한 뒤 메타데이터를 안전하게 병합/정리
+_ATOMIC_FINALIZE_LEGACY_META_LUA = (
+    _LUA_MIGRATION_HELPERS
+    + """
+local raw_meta = KEYS[1]
+local clean_meta = KEYS[2]
+local raw_zset = KEYS[3]
+local clean_zset = KEYS[4]
+local gen_key = KEYS[5]
+local raw_fb = KEYS[6]
+local clean_sid = ARGV[1]
+local ttl = tonumber(ARGV[2])
+local expected_owner = ARGV[3] or ""
+local expected_gen = tonumber(ARGV[4]) or 0
+local raw_sid = ARGV[5] or ""
+
+for _, pair in ipairs({{raw_meta, "string"}, {clean_meta, "string"}, {gen_key, "string"}, {raw_fb, "hash"}}) do
+    local tm = _key_type(pair[1])
+    if tm ~= "none" and tm ~= pair[2] then
+        return -4
+    end
+end
+if expected_owner ~= "" then
+    for _, zkey in ipairs({raw_zset, clean_zset}) do
+        local tz = _key_type(zkey)
+        if tz ~= "none" and tz ~= "zset" then
+            return -4
+        end
+    end
+end
+
+local raw_val = redis.call("GET", raw_meta)
+local clean_val = redis.call("GET", clean_meta)
+if raw_val or clean_val then
+    local v_code, r_obj, c_obj, r_owner, c_owner, r_ts, c_ts = _verify_migration_ownership(
+        raw_val, clean_val, raw_zset, clean_zset, expected_owner, raw_sid, clean_sid
+    )
+    if v_code ~= 1 then
+        return v_code
+    end
+    local cur_gen = tonumber(redis.call("GET", gen_key) or "0") or 0
+    if cur_gen ~= expected_gen then
+        -- 이관 중 canonical 세션이 삭제되었으면 정식 키를 복원하지 않고 잔여 raw 키만 제거
+        redis.call("DEL", raw_meta, raw_fb)
+        return -9
+    end
+    if not raw_val then
+        return 1
+    end
+else
+    local cur_gen = tonumber(redis.call("GET", gen_key) or "0") or 0
+    if cur_gen ~= expected_gen then
+        redis.call("DEL", raw_meta, raw_fb)
+        return -9
+    end
     return 1
 end
 
-local ok_r, r_obj = pcall(cjson.decode, raw_val)
-if not ok_r or string.match(raw_val, "^%s*{") == nil or type(r_obj) ~= "table" or r_obj[1] ~= nil then
-    return -2
-end
+local _, r_obj, c_obj, r_owner, c_owner, r_ts, c_ts = _verify_migration_ownership(
+    raw_val, clean_val, raw_zset, clean_zset, expected_owner, raw_sid, clean_sid
+)
 
-local r_owner = ""
-if r_obj["user_id"] ~= nil then
-    if type(r_obj["user_id"]) ~= "string" then
-        return -2
-    end
-    r_owner = _trim(r_obj["user_id"])
-    if r_owner == "" then
-        return -2
-    end
-end
-
-local r_ts = _validate_meta_ts_lua(r_obj)
-if not r_ts then
-    return -5
-end
-
-if expected_owner == "" or (r_owner ~= "" and r_owner ~= expected_owner) then
-    return -7
-end
-
-local clean_val = redis.call("GET", clean_meta)
 if not clean_val then
     r_obj["session_id"] = clean_sid
     r_obj["user_id"] = (r_owner ~= "") and r_owner or expected_owner
@@ -1219,31 +1314,6 @@ if not clean_val then
     redis.call("SET", clean_meta, cjson.encode(r_obj), "EX", ttl)
     redis.call("DEL", raw_meta)
     return 1
-end
-
-local ok_c, c_obj = pcall(cjson.decode, clean_val)
-if not ok_c or string.match(clean_val, "^%s*{") == nil or type(c_obj) ~= "table" or c_obj[1] ~= nil then
-    return -2
-end
-
-local c_owner = ""
-if c_obj["user_id"] ~= nil then
-    if type(c_obj["user_id"]) ~= "string" then
-        return -2
-    end
-    c_owner = _trim(c_obj["user_id"])
-    if c_owner == "" then
-        return -2
-    end
-end
-
-if (c_owner ~= "" and c_owner ~= expected_owner) or (c_owner ~= "" and r_owner ~= "" and c_owner ~= r_owner) then
-    return -7
-end
-
-local c_ts = _validate_meta_ts_lua(c_obj)
-if not c_ts then
-    return -5
 end
 
 c_obj["session_id"] = clean_sid
@@ -1329,13 +1399,14 @@ return 1
 """
 )
 
-# 세션 이관이 완료된 ZSET 배치 항목만 커밋 시점 실시간 ZSCORE로 clean_zset에 반영하고 raw_zset에서 제거
+# ZSET 배치 커밋 시 동일 Lua 스크립트 안에서 메타 소유자를 재검증한 항목만 clean_zset에 반영하고 raw_zset에서 제거
 _ATOMIC_COMMIT_USER_ZSET_BATCH_LUA = (
-    _LUA_COMMON_HELPERS
+    _LUA_MIGRATION_HELPERS
     + """
 local raw_zset = KEYS[1]
 local clean_zset = KEYS[2]
 local ttl = tonumber(ARGV[1])
+local expected_owner = ARGV[2] or ""
 
 local t_raw = _key_type(raw_zset)
 if t_raw ~= "none" and t_raw ~= "zset" then
@@ -1345,21 +1416,34 @@ local t_clean = _key_type(clean_zset)
 if t_clean ~= "none" and t_clean ~= "zset" then
     return -4
 end
+if expected_owner == "" then
+    return -7
+end
 
-for i = 2, #ARGV, 2 do
-    local raw_member = ARGV[i]
-    local clean_member = ARGV[i + 1]
+local pair_count = (#ARGV - 2) / 2
+for idx = 1, pair_count do
+    local meta_key = KEYS[2 + idx]
+    local raw_member = ARGV[2 + (idx - 1) * 2 + 1]
+    local clean_member = ARGV[2 + (idx - 1) * 2 + 2]
+    local tm = _key_type(meta_key)
+    if tm ~= "none" and tm ~= "string" then
+        return -4
+    end
     local cur_raw_v = redis.call("ZSCORE", raw_zset, raw_member)
     if cur_raw_v ~= false and cur_raw_v ~= nil then
-        local cur_raw = tonumber(cur_raw_v) or 0
-        if clean_member and clean_member ~= "" then
-            local existing_raw = redis.call("ZSCORE", clean_zset, clean_member)
-            local existing_score = (existing_raw ~= false and existing_raw ~= nil) and (tonumber(existing_raw) or 0) or 0
-            local best_score = math.max(existing_score, cur_raw)
-            redis.call("ZADD", clean_zset, best_score, clean_member)
-        end
-        if raw_zset ~= clean_zset or raw_member ~= clean_member then
-            redis.call("ZREM", raw_zset, raw_member)
+        local m_raw = redis.call("GET", meta_key)
+        local m_code, _, m_owner = _parse_meta_checked(m_raw)
+        if m_raw and m_code == 1 and m_owner ~= "" and m_owner == expected_owner then
+            local cur_raw = tonumber(cur_raw_v) or 0
+            if clean_member and clean_member ~= "" then
+                local existing_raw = redis.call("ZSCORE", clean_zset, clean_member)
+                local existing_score = (existing_raw ~= false and existing_raw ~= nil) and (tonumber(existing_raw) or 0) or 0
+                local best_score = math.max(existing_score, cur_raw)
+                redis.call("ZADD", clean_zset, best_score, clean_member)
+            end
+            if raw_zset ~= clean_zset or raw_member ~= clean_member then
+                redis.call("ZREM", raw_zset, raw_member)
+            end
         end
     end
 end
@@ -1370,15 +1454,33 @@ return 1
 """
 )
 
-# 동일 ZSET 내 패딩 멤버를 원자적으로 max 점수 유지하며 정규 멤버로 병합 승격
-_ATOMIC_ZSET_PROMOTE_MAX_LUA = """
+# 동일 ZSET 내 패딩 멤버 승격 시에도 메타 소유자를 원자적으로 재확인한 뒤 max 점수로 정규 멤버 병합
+_ATOMIC_ZSET_PROMOTE_MAX_LUA = (
+    _LUA_MIGRATION_HELPERS
+    + """
 local zset_key = KEYS[1]
+local meta_key = KEYS[2]
 local raw_member = ARGV[1]
 local clean_member = ARGV[2]
 local ttl = tonumber(ARGV[3])
+local expected_owner = ARGV[4] or ""
+
+local tz = _key_type(zset_key)
+if tz ~= "none" and tz ~= "zset" then
+    return -4
+end
+local tm = _key_type(meta_key)
+if tm ~= "none" and tm ~= "string" then
+    return -4
+end
 
 local raw_score_v = redis.call("ZSCORE", zset_key, raw_member)
 if raw_score_v ~= false and raw_score_v ~= nil then
+    local m_raw = redis.call("GET", meta_key)
+    local m_code, _, m_owner = _parse_meta_checked(m_raw)
+    if not m_raw or m_code ~= 1 or m_owner == "" or expected_owner == "" or m_owner ~= expected_owner then
+        return 0
+    end
     local raw_score = tonumber(raw_score_v) or 0
     local clean_score_v = redis.call("ZSCORE", zset_key, clean_member)
     local clean_score = (clean_score_v ~= false and clean_score_v ~= nil) and (tonumber(clean_score_v) or 0) or 0
@@ -1390,6 +1492,7 @@ if raw_score_v ~= false and raw_score_v ~= nil then
 end
 return 1
 """
+)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1598,6 +1701,9 @@ class ChatHistoryService:
     def _feedback_key(self, session_id: str) -> str:
         return f"{_FEEDBACK_PREFIX}{session_id}"
 
+    def _clear_gen_key(self, session_id: str) -> str:
+        return f"{_SESSION_CLEAR_GEN_PREFIX}{session_id}"
+
     # ── 저수준 내부 헬퍼 ───────────────────────────────────────
 
     async def _ensure_connected(self, context: str) -> None:
@@ -1769,8 +1875,11 @@ class ChatHistoryService:
         total_len: int,
         source_rank: int,
         records: List[Tuple[float, int, int, str]],
-    ) -> None:
-        """Redis 리스트를 배치 분할 조회해 중간 전체 복사본 없이 단일 정렬 레코드 목록에 직접 적재한다."""
+    ) -> str:
+        """Redis 리스트를 배치 분할 조회해 단일 정렬 레코드 목록에 적재하고 내용 다이제스트를 반환한다."""
+        if total_len == 0:
+            return "0:"
+        acc = str(total_len)
         for start in range(0, total_len, _MIGRATION_BATCH_SIZE):
             stop = min(total_len - 1, start + _MIGRATION_BATCH_SIZE - 1)
             chunk = await self._redis.lrange(list_key, start, stop)
@@ -1778,6 +1887,7 @@ class ChatHistoryService:
                 continue
             for offset, raw in enumerate(chunk):
                 item = _decode_str(raw)
+                acc = hashlib.sha1(f"{acc}\x00{item}".encode("utf-8")).hexdigest()
                 records.append(
                     (
                         _parse_msg_timestamp_epoch(item),
@@ -1786,6 +1896,42 @@ class ChatHistoryService:
                         item,
                     )
                 )
+        return acc
+
+    async def _read_hash_with_digest(self, hash_key: str) -> Tuple[Dict[str, str], str]:
+        """Redis 해시를 분할 스캔해 dict와 결정적 SHA-1 내용 다이제스트를 반환한다."""
+        mapping: Dict[str, str] = {}
+        if not await self._redis.exists(hash_key):
+            return mapping, "0:"
+
+        hscan_fn = getattr(self._redis, "hscan", None)
+        if callable(hscan_fn):
+            cursor: Any = 0
+            while True:
+                res = hscan_fn(hash_key, cursor, match="*", count=_MIGRATION_BATCH_SIZE)
+                if inspect.isawaitable(res):
+                    res = await res
+                if not isinstance(res, tuple) or len(res) != 2:
+                    break
+                next_cursor, field_map = res
+                if isinstance(field_map, dict):
+                    for k, v in field_map.items():
+                        mapping[_decode_str(k)] = _decode_str(v)
+                if int(next_cursor) == 0:
+                    break
+                cursor = next_cursor
+        else:
+            raw_map = await self._redis.hgetall(hash_key)
+            if isinstance(raw_map, dict):
+                for k, v in raw_map.items():
+                    mapping[_decode_str(k)] = _decode_str(v)
+
+        if not mapping:
+            return mapping, "0:"
+        acc = str(len(mapping))
+        for k, v in sorted(mapping.items()):
+            acc = hashlib.sha1(f"{acc}\x00{k}\x00{v}".encode("utf-8")).hexdigest()
+        return mapping, acc
 
     async def _migrate_session_history_batched(
         self,
@@ -1793,33 +1939,40 @@ class ChatHistoryService:
         clean_sid: str,
         *,
         expected_migration_owner: str,
-    ) -> bool:
-        """패딩된 레거시 히스토리를 작성 시간순·전체 중복제거 배치로 스테이징하고 CAS로 원자 교체한다."""
+        raw_zset: str,
+        clean_zset: str,
+        expected_gen: int,
+    ) -> int:
+        """패딩된 레거시 히스토리를 원자 TTL 스테이징 + 전체 내용 다이제스트 CAS로 이관한다."""
         raw_hist = self._history_key(raw_sid)
         clean_hist = self._history_key(clean_sid)
         raw_dedup = self._dedup_key(raw_sid)
         clean_dedup = self._dedup_key(clean_sid)
         raw_meta = self._session_meta_key(raw_sid)
         clean_meta = self._session_meta_key(clean_sid)
+        gen_key = self._clear_gen_key(clean_sid)
 
         for _ in range(_MIGRATION_MAX_RETRIES):
             raw_len = int(await self._redis.llen(raw_hist))
             if raw_len == 0:
                 if await self._redis.exists(raw_dedup):
                     await self._redis.delete(raw_dedup)
-                return True
+                return 1
 
             clean_len = int(await self._redis.llen(clean_hist))
             records: List[Tuple[float, int, int, str]] = []
-            await self._append_list_records_batched(raw_hist, raw_len, 0, records)
-            await self._append_list_records_batched(clean_hist, clean_len, 1, records)
+            raw_digest = await self._append_list_records_batched(
+                raw_hist, raw_len, 0, records
+            )
+            clean_digest = await self._append_list_records_batched(
+                clean_hist, clean_len, 1, records
+            )
             records.sort(key=lambda e: (e[0], e[1], e[2]))
 
             seen_msg: set[str] = set()
             seen_turn: set[Tuple[str, str]] = set()
             temp_hist = f"{clean_hist}:migrating:{uuid.uuid4().hex}"
             chunk_buf: List[str] = []
-            ttl_set = False
 
             try:
                 for _, _, _, item in records:
@@ -1848,24 +2001,42 @@ class ChatHistoryService:
                             seen_turn.add((role, tid))
                         chunk_buf.append(item)
                         if len(chunk_buf) >= _MIGRATION_BATCH_SIZE:
-                            await self._redis.rpush(temp_hist, *chunk_buf)
-                            if not ttl_set:
-                                await self._redis.expire(temp_hist, self.ttl)
-                                ttl_set = True
+                            stage_res = int(
+                                await self._redis.eval(
+                                    _ATOMIC_STAGE_LIST_CHUNK_LUA,
+                                    1,
+                                    temp_hist,
+                                    str(self.ttl),
+                                    *chunk_buf,
+                                )
+                            )
+                            _raise_for_lua_status(
+                                stage_res,
+                                wrong_owner_message="History staging conflict.",
+                            )
                             chunk_buf.clear()
 
                 records.clear()
                 if chunk_buf:
-                    await self._redis.rpush(temp_hist, *chunk_buf)
-                    if not ttl_set:
-                        await self._redis.expire(temp_hist, self.ttl)
-                        ttl_set = True
+                    stage_res = int(
+                        await self._redis.eval(
+                            _ATOMIC_STAGE_LIST_CHUNK_LUA,
+                            1,
+                            temp_hist,
+                            str(self.ttl),
+                            *chunk_buf,
+                        )
+                    )
+                    _raise_for_lua_status(
+                        stage_res,
+                        wrong_owner_message="History staging conflict.",
+                    )
                     chunk_buf.clear()
 
                 commit_res = int(
                     await self._redis.eval(
                         _ATOMIC_COMMIT_MIGRATED_HISTORY_LUA,
-                        7,
+                        10,
                         raw_hist,
                         clean_hist,
                         temp_hist,
@@ -1873,10 +2044,16 @@ class ChatHistoryService:
                         clean_dedup,
                         raw_meta,
                         clean_meta,
-                        str(raw_len),
-                        str(clean_len),
+                        raw_zset,
+                        clean_zset,
+                        gen_key,
+                        raw_digest,
+                        clean_digest,
                         str(self.ttl),
                         expected_migration_owner,
+                        str(expected_gen),
+                        raw_sid,
+                        clean_sid,
                     )
                 )
             except BaseException:
@@ -1884,14 +2061,14 @@ class ChatHistoryService:
                     await self._redis.delete(temp_hist)
                 raise
 
-            if commit_res == -7:
-                return False
+            if commit_res in (-7, -9):
+                return commit_res
             if commit_res != -8:
                 _raise_for_lua_status(
                     commit_res,
                     wrong_owner_message="History conflict during migration.",
                 )
-                return True
+                return 1
         raise RuntimeError(
             "Failed to migrate session history due to concurrent writes."
         )
@@ -1902,60 +2079,94 @@ class ChatHistoryService:
         clean_sid: str,
         *,
         expected_migration_owner: str,
-    ) -> bool:
-        """패딩된 피드백 해시의 필드명을 정규화하면서 매 배치 소유권 재검증 후 clean 피드백으로 이관한다."""
+        raw_zset: str,
+        clean_zset: str,
+        expected_gen: int,
+    ) -> int:
+        """패딩된 피드백 해시를 임시 해시에 원자 TTL 스테이징한 뒤 소유권·다이제스트 CAS로 단일 교체한다."""
         raw_fb = self._feedback_key(raw_sid)
         clean_fb = self._feedback_key(clean_sid)
         raw_meta = self._session_meta_key(raw_sid)
         clean_meta = self._session_meta_key(clean_sid)
-        if not await self._redis.exists(raw_fb):
-            return True
+        gen_key = self._clear_gen_key(clean_sid)
 
-        hscan_fn = getattr(self._redis, "hscan", None)
-        fields: List[str] = []
-        if callable(hscan_fn):
-            cursor: Any = 0
-            while True:
-                res = hscan_fn(raw_fb, cursor, match="*", count=_MIGRATION_BATCH_SIZE)
-                if inspect.isawaitable(res):
-                    res = await res
-                if not isinstance(res, tuple) or len(res) != 2:
-                    break
-                next_cursor, field_map = res
-                if isinstance(field_map, dict) and field_map:
-                    fields.extend(_decode_str(k) for k in field_map.keys())
-                if int(next_cursor) == 0:
-                    break
-                cursor = next_cursor
-        else:
-            raw_map = await self._redis.hgetall(raw_fb)
-            if isinstance(raw_map, dict) and raw_map:
-                fields.extend(_decode_str(k) for k in raw_map.keys())
+        for _ in range(_MIGRATION_MAX_RETRIES):
+            raw_map, raw_digest = await self._read_hash_with_digest(raw_fb)
+            if not raw_map:
+                return 1
+            clean_map, clean_digest = await self._read_hash_with_digest(clean_fb)
 
-        if fields:
-            unique_fields = list(dict.fromkeys(fields))
-            for start in range(0, len(unique_fields), _MIGRATION_BATCH_SIZE):
-                batch_fields = unique_fields[start : start + _MIGRATION_BATCH_SIZE]
-                res_f = int(
+            merged_fb = dict(clean_map)
+            for rf, rval in raw_map.items():
+                cf = _normalize_id(rf)
+                if not cf:
+                    continue
+                if cf not in merged_fb:
+                    merged_fb[cf] = rval
+                else:
+                    if _parse_msg_timestamp_epoch(rval) > _parse_msg_timestamp_epoch(
+                        merged_fb[cf]
+                    ):
+                        merged_fb[cf] = rval
+
+            temp_fb = f"{clean_fb}:migrating:{uuid.uuid4().hex}"
+            try:
+                items = list(merged_fb.items())
+                for start in range(0, len(items), _MIGRATION_BATCH_SIZE):
+                    chunk_pairs: List[str] = []
+                    for fk, fv in items[start : start + _MIGRATION_BATCH_SIZE]:
+                        chunk_pairs.extend([fk, fv])
+                    stage_res = int(
+                        await self._redis.eval(
+                            _ATOMIC_STAGE_HASH_CHUNK_LUA,
+                            1,
+                            temp_fb,
+                            str(self.ttl),
+                            *chunk_pairs,
+                        )
+                    )
+                    _raise_for_lua_status(
+                        stage_res,
+                        wrong_owner_message="Feedback staging conflict.",
+                    )
+
+                commit_res = int(
                     await self._redis.eval(
-                        _ATOMIC_MIGRATE_FEEDBACK_BATCH_LUA,
-                        4,
+                        _ATOMIC_COMMIT_MIGRATED_FEEDBACK_LUA,
+                        8,
                         raw_fb,
                         clean_fb,
+                        temp_fb,
                         raw_meta,
                         clean_meta,
+                        raw_zset,
+                        clean_zset,
+                        gen_key,
+                        raw_digest,
+                        clean_digest,
                         str(self.ttl),
                         expected_migration_owner,
-                        *batch_fields,
+                        str(expected_gen),
+                        raw_sid,
+                        clean_sid,
                     )
                 )
-                if res_f == -7:
-                    return False
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await self._redis.delete(temp_fb)
+                raise
+
+            if commit_res in (-7, -9):
+                return commit_res
+            if commit_res != -8:
                 _raise_for_lua_status(
-                    res_f,
+                    commit_res,
                     wrong_owner_message="Feedback conflict during migration.",
                 )
-        return True
+                return 1
+        raise RuntimeError(
+            "Failed to migrate session feedback due to concurrent writes."
+        )
 
     async def _migrate_single_session_alias(
         self,
@@ -1965,7 +2176,7 @@ class ChatHistoryService:
         expected_owner: str = "",
         raw_user_id: str = "",
     ) -> bool:
-        """단일 패딩 세션 별칭의 소유자/무결성 검증 후 각 커밋 단계마다 소유권을 재확인하며 이관한다."""
+        """단일 패딩 세션 별칭의 소유자/무결성 검증 후 clear 세대·ZSET 증명·내용 CAS를 재확인하며 이관한다."""
         raw_hist = self._history_key(raw_sid)
         clean_hist = self._history_key(clean_sid)
         raw_dedup = self._dedup_key(raw_sid)
@@ -1974,6 +2185,7 @@ class ChatHistoryService:
         clean_meta = self._session_meta_key(clean_sid)
         raw_fb = self._feedback_key(raw_sid)
         clean_fb = self._feedback_key(clean_sid)
+        gen_key = self._clear_gen_key(clean_sid)
 
         effective_owner = expected_owner
         if not effective_owner:
@@ -2010,7 +2222,7 @@ class ChatHistoryService:
         pre_res = int(
             await self._redis.eval(
                 _ATOMIC_MIGRATE_META_CHECK_LUA,
-                10,
+                11,
                 raw_hist,
                 clean_hist,
                 raw_dedup,
@@ -2021,6 +2233,7 @@ class ChatHistoryService:
                 clean_fb,
                 raw_zset,
                 clean_zset,
+                gen_key,
                 effective_owner,
                 raw_sid,
                 clean_sid,
@@ -2038,36 +2251,54 @@ class ChatHistoryService:
             pre_res,
             wrong_owner_message="Session owner mismatch during migration.",
         )
+        expected_gen = pre_res - 1
 
-        hist_ok = await self._migrate_session_history_batched(
+        hist_status = await self._migrate_session_history_batched(
             raw_sid,
             clean_sid,
             expected_migration_owner=effective_owner,
+            raw_zset=raw_zset,
+            clean_zset=clean_zset,
+            expected_gen=expected_gen,
         )
-        if not hist_ok:
+        if hist_status == -7:
             return False
 
-        fb_ok = await self._migrate_session_feedback_batched(
-            raw_sid,
-            clean_sid,
-            expected_migration_owner=effective_owner,
-        )
-        if not fb_ok:
-            return False
+        if hist_status == 1:
+            fb_status = await self._migrate_session_feedback_batched(
+                raw_sid,
+                clean_sid,
+                expected_migration_owner=effective_owner,
+                raw_zset=raw_zset,
+                clean_zset=clean_zset,
+                expected_gen=expected_gen,
+            )
+            if fb_status == -7:
+                return False
+        else:
+            fb_status = hist_status
 
         fin_res = int(
             await self._redis.eval(
                 _ATOMIC_FINALIZE_LEGACY_META_LUA,
-                2,
+                6,
                 raw_meta,
                 clean_meta,
+                raw_zset,
+                clean_zset,
+                gen_key,
+                raw_fb,
                 clean_sid,
                 str(self.ttl),
                 effective_owner,
+                str(expected_gen),
+                raw_sid,
             )
         )
         if fin_res == -7:
             return False
+        if fin_res == -9 or fb_status == -9:
+            return True
         _raise_for_lua_status(
             fin_res,
             wrong_owner_message="Session owner mismatch during migration.",
@@ -2075,7 +2306,7 @@ class ChatHistoryService:
         return True
 
     async def _migrate_user_zset_alias(self, raw_uid: str, clean_uid: str) -> None:
-        """패딩된 사용자 ZSET을 배치 단위로 이관하며, 소유자 일치 검증을 통과한 항목만 clean_zset에 반영한다."""
+        """패딩된 사용자 ZSET을 배치 단위로 이관하며, 커밋 Lua 내에서 소유자 일치 검증을 통과한 항목만 반영한다."""
         raw_zset = self._user_sessions_key(raw_uid)
         clean_zset = self._user_sessions_key(clean_uid)
         if not await self._redis.exists(raw_zset):
@@ -2106,6 +2337,7 @@ class ChatHistoryService:
         for start in range(0, len(unique_members), _MIGRATION_BATCH_SIZE):
             chunk = unique_members[start : start + _MIGRATION_BATCH_SIZE]
             flat_args: List[str] = []
+            meta_keys: List[str] = []
             for raw_m in chunk:
                 clean_m = _normalize_id(raw_m)
                 if not clean_m:
@@ -2144,15 +2376,18 @@ class ChatHistoryService:
                         norm_res,
                         wrong_owner_message="User index mismatch during migration.",
                     )
+                meta_keys.append(self._session_meta_key(clean_m))
                 flat_args.extend([raw_m, clean_m])
             if flat_args:
                 commit_z = int(
                     await self._redis.eval(
                         _ATOMIC_COMMIT_USER_ZSET_BATCH_LUA,
-                        2,
+                        2 + len(meta_keys),
                         raw_zset,
                         clean_zset,
+                        *meta_keys,
                         str(self.ttl),
+                        clean_uid,
                         *flat_args,
                     )
                 )
@@ -2207,8 +2442,8 @@ class ChatHistoryService:
             return 0
 
         session_prefixes = (
-            _HISTORY_PREFIX,
             _HISTORY_DEDUP_PREFIX,
+            _HISTORY_PREFIX,
             _SESSION_META_PREFIX,
             _FEEDBACK_PREFIX,
         )
@@ -2224,7 +2459,7 @@ class ChatHistoryService:
             next_cursor, keys = res
             for raw_key in keys or ():
                 key_str = _decode_str(raw_key)
-                if ":migrating:" in key_str:
+                if _STAGING_KEY_RE.match(key_str):
                     continue
                 matched_session = False
                 for prefix in session_prefixes:
@@ -2479,11 +2714,13 @@ class ChatHistoryService:
                         migrated_any_member = True
                         await self._redis.eval(
                             _ATOMIC_ZSET_PROMOTE_MAX_LUA,
-                            1,
+                            2,
                             user_sessions_key,
+                            self._session_meta_key(clean_sid),
                             raw_sid,
                             clean_sid,
                             str(self.ttl),
+                            clean_user_id,
                         )
             if migrated_any_member:
                 raw_ids = await self._redis.zrevrange(user_sessions_key, 0, -1)
@@ -3010,15 +3247,17 @@ class ChatHistoryService:
                 )
                 cleared_raw = await self._redis.eval(
                     _ATOMIC_CLEAR_HISTORY_LUA,
-                    5,
+                    6,
                     self._history_key(clean_session_id),
                     self._dedup_key(clean_session_id),
                     self._session_meta_key(clean_session_id),
                     explicit_zset_key,
                     meta_zset_key,
+                    self._clear_gen_key(clean_session_id),
                     clean_session_id,
                     explicit_user_id,
                     meta_owner,
+                    str(self.ttl),
                 )
                 if int(cleared_raw) == 1:
                     break

@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 from backend.agent.error_utils import (  # type: ignore[import]
     build_meta,
@@ -20,6 +21,7 @@ from backend.api.models import ChatMessage  # type: ignore[import]
 from backend.config import PathConfig
 from backend.services.chat_history_service import (  # type: ignore[import]
     ChatHistoryService,
+    RedisUnavailableError,
     get_chat_history_service,
 )
 from backend.services.golden_dataset_service import (
@@ -43,6 +45,9 @@ _DEFAULT_SYSTEM_PROMPT: str = (
     "This is an automatically extracted golden dataset."
 )
 _FALLBACK_ANSWER_TEXT: str = "Positive AI response"
+_DEFAULT_ALIAS_MIGRATION_INTERVAL_MINUTES = 60
+_MIN_ALIAS_MIGRATION_INTERVAL_MINUTES = 1
+_MAX_ALIAS_MIGRATION_INTERVAL_MINUTES = 1440
 
 
 async def _resolve_qa_context(
@@ -325,6 +330,34 @@ def parse_env_int(key: str, default: int, min_val: int, max_val: int) -> int:
     return default
 
 
+async def run_legacy_padded_alias_migration(
+    chat_history_service: Optional[ChatHistoryService] = None,
+) -> int:
+    """서버 시작 및 예약 배치에서 공백 패딩 레거시 Redis 키 별칭을 일괄 탐색·이관한다."""
+    svc = chat_history_service or get_chat_history_service()
+    try:
+        migrated = await svc.migrate_legacy_padded_aliases()
+        if migrated > 0:
+            logger.info(
+                "[OBS] Completed legacy padded session alias migration.",
+                extra={"migrated_count": migrated},
+            )
+        return migrated
+    except RedisUnavailableError:
+        logger.warning(
+            "[OBS] Skipped legacy padded session alias migration: Redis is not connected."
+        )
+        return 0
+    except Exception as e:
+        log_agent_error(
+            logger,
+            "Failed legacy padded session alias migration",
+            e,
+            build_meta({"job": "legacy_padded_alias_migration"}),
+        )
+        return 0
+
+
 def start_scheduler():
     """
     APScheduler를 시작하고 예약된 작업들을 등록합니다.
@@ -351,6 +384,19 @@ def start_scheduler():
         extract_and_serialize_golden_dataset,
         CronTrigger(hour=cron_hour, minute=cron_minute, timezone=cron_timezone),
         id="daily_golden_dataset_extractor",
+        replace_existing=True,
+    )
+
+    alias_interval_minutes = parse_env_int(
+        "LEGACY_ALIAS_MIGRATION_INTERVAL_MINUTES",
+        _DEFAULT_ALIAS_MIGRATION_INTERVAL_MINUTES,
+        _MIN_ALIAS_MIGRATION_INTERVAL_MINUTES,
+        _MAX_ALIAS_MIGRATION_INTERVAL_MINUTES,
+    )
+    scheduler.add_job(
+        run_legacy_padded_alias_migration,
+        IntervalTrigger(minutes=alias_interval_minutes, timezone=cron_timezone),
+        id="legacy_padded_alias_migration",
         replace_existing=True,
     )
 
