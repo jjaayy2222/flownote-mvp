@@ -462,7 +462,7 @@ Standalone Question:"""
             ):
                 migrated_ok = (
                     await self.chat_history_service._migrate_legacy_padded_ids(
-                        raw_session_id, None
+                        raw_session_id, user_id
                     )
                 )
                 if migrated_ok is False:

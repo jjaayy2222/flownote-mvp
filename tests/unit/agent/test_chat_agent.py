@@ -1207,6 +1207,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             _ATOMIC_COMMIT_MIGRATED_HISTORY_LUA,
             _ATOMIC_COMMIT_USER_ZSET_BATCH_LUA,
             _ATOMIC_FINALIZE_LEGACY_META_LUA,
+            _ATOMIC_MIGRATE_EMPTY_HIST_DEDUP_LUA,
             _ATOMIC_MIGRATE_META_CHECK_LUA,
             _ATOMIC_NORMALIZE_META_OWNER_LUA,
             _ATOMIC_STAGE_HASH_CHUNK_LUA,
@@ -1306,7 +1307,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
             z.update(mapping)
             return len(mapping)
 
-        async def _eval(script: str, numkeys: int, *args: Any) -> int:
+        async def _eval(script: str, numkeys: int, *args: Any) -> Any:
             if script == _ATOMIC_ADD_MESSAGE_LUA:
                 self.assertEqual(numkeys, 4)
                 hist_key, dedup_key, meta_key, zset_key = args[:4]
@@ -1586,7 +1587,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     meta_zset_key,
                     gen_key,
                 ) = args[:6]
-                sid, explicit_uid, expected_meta_uid, ttl_clr = args[6:10]
+                sid, explicit_uid, expected_meta_uid, ttl_clr, clear_tok = args[6:11]
                 meta_raw = redis_kv.get(meta_key)
                 if meta_raw:
                     meta = json.loads(meta_raw)
@@ -1601,8 +1602,8 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                             redis_zsets.get(meta_zset_key, {}).pop(sid, None)
                 if explicit_uid:
                     redis_zsets.get(explicit_zset_key, {}).pop(sid, None)
-                redis_kv[gen_key] = str(int(redis_kv.get(gen_key) or 0) + 1)
-                redis_ttls[gen_key] = int(ttl_clr)
+                redis_kv[gen_key] = clear_tok
+                redis_ttls[gen_key] = int(ttl_clr) * 2
                 redis_lists.pop(hist_key, None)
                 redis_sets.pop(dedup_key, None)
                 redis_kv.pop(meta_key, None)
@@ -1823,11 +1824,45 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 if h:
                     redis_ttls[temp_k] = ttl_s
                 return 1
+
+            def _detect_clear_conflict_py(
+                gen_k: str,
+                exp_tok: str,
+                had_meta_f: str,
+                had_hist_f: str,
+                had_zset_f: str,
+                clean_meta_k: str,
+                clean_hist_k: str,
+                clean_zset_k: str,
+                clean_sid_v: str,
+                exp_own: str,
+                synth_tok: str,
+                ttl_val: int,
+            ) -> bool:
+                cur_tok = redis_kv.get(gen_k) or ""
+                if cur_tok != exp_tok:
+                    return True
+                older_cleared = (
+                    (had_meta_f == "1" and clean_meta_k not in redis_kv)
+                    or (had_hist_f == "1" and clean_hist_k not in redis_lists)
+                    or (
+                        had_zset_f == "1"
+                        and bool(exp_own)
+                        and clean_sid_v not in redis_zsets.get(clean_zset_k, {})
+                    )
+                )
+                if older_cleared:
+                    if not cur_tok and synth_tok:
+                        redis_kv[gen_k] = synth_tok
+                        redis_ttls[gen_k] = ttl_val * 2
+                    return True
+                return False
+
             if script == _ATOMIC_MIGRATE_META_CHECK_LUA:
                 self.assertEqual(numkeys, 11)
                 (
                     raw_hist,
-                    _,
+                    clean_hist,
                     raw_dedup,
                     _,
                     raw_meta,
@@ -1874,7 +1909,68 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 )
                 if vc != 1:
                     return vc
-                return int(redis_kv.get(gen_key) or 0) + 1
+                return [
+                    1,
+                    redis_kv.get(gen_key) or "",
+                    "1" if clean_meta in redis_kv else "0",
+                    "1" if clean_hist in redis_lists else "0",
+                    (
+                        "1"
+                        if expected_owner
+                        and clean_sid_arg in redis_zsets.get(clean_zset, {})
+                        else "0"
+                    ),
+                ]
+            if script == _ATOMIC_MIGRATE_EMPTY_HIST_DEDUP_LUA:
+                self.assertEqual(numkeys, 9)
+                (
+                    raw_hist,
+                    clean_hist,
+                    raw_dedup,
+                    clean_dedup,
+                    raw_meta,
+                    clean_meta,
+                    raw_zset,
+                    clean_zset,
+                    gen_key,
+                ) = args[:9]
+                ttl_d = int(args[9])
+                expected_owner, expected_tok, hm, hh, hz, synth_tok, r_sid, c_sid = (
+                    args[10:18]
+                )
+                if redis_lists.get(raw_hist):
+                    return -8
+                vc = _verify_mig_owner_py(
+                    raw_meta,
+                    clean_meta,
+                    raw_zset,
+                    clean_zset,
+                    expected_owner,
+                    r_sid,
+                    c_sid,
+                )
+                if vc != 1:
+                    return vc
+                if _detect_clear_conflict_py(
+                    gen_key,
+                    expected_tok,
+                    hm,
+                    hh,
+                    hz,
+                    clean_meta,
+                    clean_hist,
+                    clean_zset,
+                    c_sid,
+                    expected_owner,
+                    synth_tok,
+                    ttl_d,
+                ):
+                    redis_sets.pop(raw_dedup, None)
+                    return -9
+                members = redis_sets.pop(raw_dedup, set())
+                if members:
+                    redis_sets.setdefault(clean_dedup, set()).update(members)
+                return 1
             if script == _ATOMIC_COMMIT_MIGRATED_HISTORY_LUA:
                 self.assertEqual(numkeys, 10)
                 (
@@ -1889,9 +1985,8 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     clean_zset,
                     gen_key,
                 ) = args[:10]
-                exp_raw_dig, exp_clean_dig, _ttl_h, expected_owner = args[10:14]
-                exp_gen = int(args[14])
-                r_sid, c_sid = args[15], args[16]
+                exp_raw_dig, exp_clean_dig, ttl_h_s, expected_owner = args[10:14]
+                exp_tok, r_sid, c_sid, exp_temp, hm, hh, hz, synth_tok = args[14:22]
                 vc = _verify_mig_owner_py(
                     raw_meta,
                     clean_meta,
@@ -1904,7 +1999,20 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 if vc != 1:
                     redis_lists.pop(temp_hist, None)
                     return vc
-                if int(redis_kv.get(gen_key) or 0) != exp_gen:
+                if _detect_clear_conflict_py(
+                    gen_key,
+                    exp_tok,
+                    hm,
+                    hh,
+                    hz,
+                    clean_meta,
+                    clean_hist,
+                    clean_zset,
+                    c_sid,
+                    expected_owner,
+                    synth_tok,
+                    int(ttl_h_s),
+                ):
                     redis_lists.pop(temp_hist, None)
                     redis_lists.pop(raw_hist, None)
                     redis_sets.pop(raw_dedup, None)
@@ -1915,6 +2023,8 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 ):
                     redis_lists.pop(temp_hist, None)
                     return -8
+                if exp_temp == "1" and temp_hist not in redis_lists:
+                    return -8
                 if temp_hist in redis_lists:
                     redis_lists[clean_hist] = redis_lists.pop(temp_hist)
                 redis_lists.pop(raw_hist, None)
@@ -1922,7 +2032,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 redis_sets.pop(clean_dedup, None)
                 return 1
             if script == _ATOMIC_COMMIT_MIGRATED_FEEDBACK_LUA:
-                self.assertEqual(numkeys, 8)
+                self.assertEqual(numkeys, 7)
                 (
                     raw_fb,
                     clean_fb,
@@ -1931,11 +2041,9 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     clean_meta,
                     raw_zset,
                     clean_zset,
-                    gen_key,
-                ) = args[:8]
-                exp_raw_dig, exp_clean_dig, _ttl_f, expected_owner = args[8:12]
-                exp_gen = int(args[12])
-                r_sid, c_sid = args[13], args[14]
+                ) = args[:7]
+                exp_raw_dig, exp_clean_dig, _ttl_f, expected_owner = args[7:11]
+                r_sid, c_sid, exp_temp = args[11:14]
                 vc = _verify_mig_owner_py(
                     raw_meta,
                     clean_meta,
@@ -1948,51 +2056,64 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                 if vc != 1:
                     redis_hashes.pop(temp_fb, None)
                     return vc
-                if int(redis_kv.get(gen_key) or 0) != exp_gen:
-                    redis_hashes.pop(temp_fb, None)
-                    redis_hashes.pop(raw_fb, None)
-                    return -9
                 if (
                     _hash_digest_py(raw_fb) != exp_raw_dig
                     or _hash_digest_py(clean_fb) != exp_clean_dig
                 ):
                     redis_hashes.pop(temp_fb, None)
                     return -8
+                if exp_temp == "1" and temp_fb not in redis_hashes:
+                    return -8
                 if temp_fb in redis_hashes:
                     redis_hashes[clean_fb] = redis_hashes.pop(temp_fb)
                 redis_hashes.pop(raw_fb, None)
                 return 1
             if script == _ATOMIC_FINALIZE_LEGACY_META_LUA:
-                self.assertEqual(numkeys, 6)
-                raw_meta, clean_meta, raw_zset, clean_zset, gen_key, raw_fb = args[:6]
-                clean_sid, _ttl_m, expected_owner = args[6:9]
-                exp_gen = int(args[9])
-                raw_sid_a = args[10]
+                self.assertEqual(numkeys, 8)
+                (
+                    raw_meta,
+                    clean_meta,
+                    raw_zset,
+                    clean_zset,
+                    gen_key,
+                    raw_hist,
+                    raw_dedup,
+                    clean_hist,
+                ) = args[:8]
+                clean_sid, ttl_m_s, expected_owner = args[8:11]
+                exp_tok, raw_sid_a, hm, hh, hz, synth_tok, force_clr = args[11:18]
                 raw_val = redis_kv.get(raw_meta)
                 clean_val = redis_kv.get(clean_meta)
-                if raw_val or clean_val:
-                    vc = _verify_mig_owner_py(
-                        raw_meta,
-                        clean_meta,
-                        raw_zset,
-                        clean_zset,
-                        expected_owner,
-                        raw_sid_a,
-                        clean_sid,
-                    )
-                    if vc != 1:
-                        return vc
-                    if int(redis_kv.get(gen_key) or 0) != exp_gen:
-                        redis_kv.pop(raw_meta, None)
-                        redis_hashes.pop(raw_fb, None)
-                        return -9
-                    if not raw_val:
-                        return 1
-                else:
-                    if int(redis_kv.get(gen_key) or 0) != exp_gen:
-                        redis_kv.pop(raw_meta, None)
-                        redis_hashes.pop(raw_fb, None)
-                        return -9
+                vc = _verify_mig_owner_py(
+                    raw_meta,
+                    clean_meta,
+                    raw_zset,
+                    clean_zset,
+                    expected_owner,
+                    raw_sid_a,
+                    clean_sid,
+                )
+                if vc != 1:
+                    return vc
+                if force_clr == "1" or _detect_clear_conflict_py(
+                    gen_key,
+                    exp_tok,
+                    hm,
+                    hh,
+                    hz,
+                    clean_meta,
+                    clean_hist,
+                    clean_zset,
+                    clean_sid,
+                    expected_owner,
+                    synth_tok,
+                    int(ttl_m_s),
+                ):
+                    redis_kv.pop(raw_meta, None)
+                    redis_lists.pop(raw_hist, None)
+                    redis_sets.pop(raw_dedup, None)
+                    return -9
+                if not raw_val:
                     return 1
                 r_obj = json.loads(redis_kv.pop(raw_meta))
                 r_own = (
@@ -2884,6 +3005,7 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
         )
         from backend.services.chat_history_service import (  # type: ignore[import, import-untyped, reportMissingImports]
             _ATOMIC_ADD_MESSAGE_LUA,
+            _ATOMIC_COMMIT_MIGRATED_FEEDBACK_LUA,
             _ATOMIC_COMMIT_USER_ZSET_BATCH_LUA,
             _ATOMIC_FINALIZE_LEGACY_META_LUA,
             _ATOMIC_MIGRATE_META_CHECK_LUA,
@@ -4100,14 +4222,21 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     )
                     client.eval = orig_eval_c4s
                     self.assertTrue(did_clear_c4)
+                    self.assertEqual(await client.llen("chat:history:clear-gen-sid"), 0)
                     self.assertIsNone(
                         await client.get("chat:session:meta:clear-gen-sid")
                     )
                     self.assertIsNone(
                         await client.get("chat:session:meta:  clear-gen-sid  ")
                     )
-                    # 이후 추가 배치 스캔이 다시 돌아도 삭제된 세션이 복원되지 않음
+                    # 22차 #5 검증: history clear 경합 중에도 패딩 키에만 있던 레거시 피드백은 유실되지 않고 보존됨
+                    c4_fbs = await history_svc.get_session_feedback(
+                        "clear-gen-sid", limit=10
+                    )
+                    self.assertEqual([f["message_id"] for f in c4_fbs], ["m-c4"])
+                    # 이후 추가 배치 스캔이 다시 돌아도 삭제된 세션·기록이 복원되지 않음
                     await history_svc.migrate_legacy_padded_aliases()
+                    self.assertEqual(await client.llen("chat:history:clear-gen-sid"), 0)
                     self.assertIsNone(
                         await client.get("chat:session:meta:clear-gen-sid")
                     )
@@ -4210,6 +4339,13 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                             "chat:user:sessions:user-z6-old", "z6-race-sid"
                         )
                     )
+                    # 22차 #11 검증: 거부된 커밋 이후에도 원시 패딩 사용자 ZSET 항목이 유실되지 않고 보존됨
+                    self.assertEqual(
+                        await client.zscore(
+                            "chat:user:sessions:  user-z6-old  ", "z6-race-sid"
+                        ),
+                        500.0,
+                    )
 
                     # 12-18 (21차 #8/#9/#10 & #11): dedup 키 우선 매칭(WRONGTYPE 방지) 및 ':migrating:' 포함 유효 패딩 ID 정상 이관
                     await client.set(
@@ -4241,6 +4377,15 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                     self.assertGreaterEqual(scan_migrated, 2)
                     self.assertIsNotNone(
                         await client.get("chat:session:meta:dedup-only-sid")
+                    )
+                    # 22차 #12 검증: dedup 멤버가 정규 dedup 키로 보존되고 패딩 dedup 키는 제거됨
+                    self.assertEqual(
+                        await client.smembers("chat:history:dedup:dedup-only-sid"),
+                        {"msg:m-d1"},
+                    )
+                    self.assertEqual(
+                        await client.exists("chat:history:dedup:  dedup-only-sid  "),
+                        0,
                     )
                     mig_custom_hist = await history_svc.get_history(
                         "sess:migrating:custom", limit=None
@@ -4281,6 +4426,220 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                         start_scheduler()
                         job_ids = {j.id for j in scheduler.get_jobs()}
                     self.assertIn("legacy_padded_alias_migration", job_ids)
+
+                    # 12-20 (22차 #1 & #2): canonical clear 후 남아 있던 패딩 별칭을 이후 스캔해도 삭제 기록 복원 차단(피드백만 보존)
+                    await client.set(
+                        "chat:session:meta:c22-later-sid",
+                        json.dumps(
+                            {
+                                "session_id": "c22-later-sid",
+                                "user_id": "user-c22",
+                            }
+                        ),
+                    )
+                    await client.zadd(
+                        "chat:user:sessions:user-c22",
+                        {"c22-later-sid": 1700000000.0},
+                    )
+                    await client.set(
+                        "chat:session:meta:  c22-later-sid  ",
+                        json.dumps(
+                            {
+                                "session_id": "  c22-later-sid  ",
+                                "user_id": "user-c22",
+                            }
+                        ),
+                    )
+                    await client.rpush(
+                        "chat:history:  c22-later-sid  ",
+                        json.dumps({"role": "user", "content": "삭제 후 부활 금지"}),
+                    )
+                    await client.hset(
+                        "chat:feedback:  c22-later-sid  ",
+                        "m-c22-fb",
+                        json.dumps(
+                            {"rating": "up", "timestamp": "2025-01-01T00:00:00+00:00"}
+                        ),
+                    )
+                    await history_svc.clear_history("c22-later-sid", "user-c22")
+                    first_marker = await client.get("chat:session:gen:c22-later-sid")
+                    self.assertIsNotNone(first_marker)
+                    self.assertGreater(
+                        await client.ttl("chat:session:gen:c22-later-sid"),
+                        history_svc.ttl,
+                    )
+                    await history_svc.migrate_legacy_padded_aliases()
+                    self.assertEqual(await client.llen("chat:history:c22-later-sid"), 0)
+                    self.assertIsNone(
+                        await client.get("chat:session:meta:c22-later-sid")
+                    )
+                    self.assertEqual(
+                        [
+                            f["message_id"]
+                            for f in await history_svc.get_session_feedback(
+                                "c22-later-sid", limit=10
+                            )
+                        ],
+                        ["m-c22-fb"],
+                    )
+                    # 마커 만료 후 재삭제 시에도 이전 UUID 토큰과 절대 충돌하지 않음 (#2)
+                    await client.delete("chat:session:gen:c22-later-sid")
+                    await history_svc.clear_history("c22-later-sid", "user-c22")
+                    second_marker = await client.get("chat:session:gen:c22-later-sid")
+                    self.assertNotEqual(first_marker, second_marker)
+
+                    # 12-21 (22차 #3): 구버전 인스턴스가 gen 키 없이 canonical 키만 직접 삭제해도 최신 이관이 감지·준수
+                    await client.set(
+                        "chat:session:meta:  old-clear-sid  ",
+                        json.dumps(
+                            {
+                                "session_id": "  old-clear-sid  ",
+                                "user_id": "user-oldc",
+                            }
+                        ),
+                    )
+                    await client.rpush(
+                        "chat:history:  old-clear-sid  ",
+                        json.dumps({"role": "user", "content": "구버전 삭제 대상"}),
+                    )
+                    await client.set(
+                        "chat:session:meta:old-clear-sid",
+                        json.dumps(
+                            {
+                                "session_id": "old-clear-sid",
+                                "user_id": "user-oldc",
+                            }
+                        ),
+                    )
+                    orig_eval_oc = client.eval
+                    did_old_clear = False
+
+                    async def _eval_older_instance_clear(
+                        script: str, numkeys: int, *args: Any
+                    ) -> Any:
+                        nonlocal did_old_clear
+                        res_oc = await orig_eval_oc(script, numkeys, *args)
+                        if (
+                            not did_old_clear
+                            and script == _ATOMIC_STAGE_LIST_CHUNK_LUA
+                            and str(args[0]).startswith(
+                                "chat:history:old-clear-sid:migrating:"
+                            )
+                        ):
+                            did_old_clear = True
+                            await client.delete(
+                                "chat:session:meta:old-clear-sid",
+                                "chat:history:old-clear-sid",
+                                "chat:history:dedup:old-clear-sid",
+                            )
+                        return res_oc
+
+                    client.eval = _eval_older_instance_clear
+                    self.assertIs(
+                        await history_svc._migrate_single_session_alias(
+                            "  old-clear-sid  ",
+                            "old-clear-sid",
+                            expected_owner="user-oldc",
+                        ),
+                        True,
+                    )
+                    client.eval = orig_eval_oc
+                    self.assertTrue(did_old_clear)
+                    self.assertEqual(await client.llen("chat:history:old-clear-sid"), 0)
+                    self.assertIsNone(
+                        await client.get("chat:session:meta:old-clear-sid")
+                    )
+
+                    # 12-22 (22차 #6): temp_fb가 스테이징 후 만료/삭제되어도 raw_fb를 삭제하지 않고 재시도로 복구
+                    await client.set(
+                        "chat:session:meta:  fb-evict-sid  ",
+                        json.dumps(
+                            {
+                                "session_id": "  fb-evict-sid  ",
+                                "user_id": "user-fbe",
+                            }
+                        ),
+                    )
+                    await client.hset(
+                        "chat:feedback:  fb-evict-sid  ",
+                        "m-fbe-1",
+                        json.dumps(
+                            {"rating": "up", "timestamp": "2025-01-01T00:00:00+00:00"}
+                        ),
+                    )
+                    orig_eval_fbe = client.eval
+                    evicted_once = False
+
+                    async def _eval_evict_temp_fb(
+                        script: str, numkeys: int, *args: Any
+                    ) -> Any:
+                        nonlocal evicted_once
+                        if (
+                            not evicted_once
+                            and script == _ATOMIC_COMMIT_MIGRATED_FEEDBACK_LUA
+                            and str(args[0]) == "chat:feedback:  fb-evict-sid  "
+                        ):
+                            evicted_once = True
+                            await client.delete(args[2])
+                        return await orig_eval_fbe(script, numkeys, *args)
+
+                    client.eval = _eval_evict_temp_fb
+                    fbe_res = await history_svc.get_session_feedback(
+                        "  fb-evict-sid  ", limit=5
+                    )
+                    client.eval = orig_eval_fbe
+                    self.assertTrue(evicted_once)
+                    self.assertEqual([f["message_id"] for f in fbe_res], ["m-fbe-1"])
+
+                    # 12-23 (22차 #7/#8): 소유자 없는 레거시 별칭 읽기 시 build_agent_state_and_graph가 user_id ZSET 증명을 전달해 허용
+                    await client.set(
+                        "chat:session:meta:  zproof-read-sid  ",
+                        json.dumps({"session_id": "  zproof-read-sid  "}),
+                    )
+                    await client.rpush(
+                        "chat:history:  zproof-read-sid  ",
+                        json.dumps({"role": "user", "content": "ZSET 증명 읽기 성공"}),
+                    )
+                    await client.zadd(
+                        "chat:user:sessions:user-zread",
+                        {"  zproof-read-sid  ": 1700000000.0},
+                    )
+                    with patch.object(
+                        cs_test,
+                        "_rephrase_query",
+                        new=AsyncMock(return_value="ZSET 질문"),
+                    ):
+                        state_res, _ = await cs_test.build_agent_state_and_graph(
+                            query="ZSET 질문",
+                            user_id="user-zread",
+                            session_id="  zproof-read-sid  ",
+                        )
+                    self.assertEqual(len(state_res["messages"]), 2)
+                    self.assertEqual(
+                        [m.content for m in state_res["messages"]],
+                        ["ZSET 증명 읽기 성공", "ZSET 질문"],
+                    )
+
+                    # 12-24 (22차 #9): 'dedup:'으로 시작하는 패딩 세션 ID도 Redis TYPE 기반으로 정상 분류·이관
+                    await client.set(
+                        "chat:session:meta:dedup:prefixed-sid  ",
+                        json.dumps(
+                            {
+                                "session_id": "dedup:prefixed-sid  ",
+                                "user_id": "user-d9",
+                            }
+                        ),
+                    )
+                    await client.rpush(
+                        "chat:history:dedup:prefixed-sid  ",
+                        json.dumps({"role": "user", "content": "dedup 접두 세션"}),
+                    )
+                    d9_migrated = await history_svc.migrate_legacy_padded_aliases()
+                    self.assertGreaterEqual(d9_migrated, 1)
+                    d9_hist = await history_svc.get_history(
+                        "dedup:prefixed-sid", limit=None
+                    )
+                    self.assertEqual([m.content for m in d9_hist], ["dedup 접두 세션"])
             finally:
                 await client.aclose()
                 proc.terminate()
