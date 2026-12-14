@@ -37,6 +37,7 @@ _SESSION_META_PREFIX = "chat:session:meta:"
 _USER_SESSIONS_PREFIX = "chat:user:sessions:"
 _FEEDBACK_PREFIX = "chat:feedback:"
 _SESSION_CLEAR_GEN_PREFIX = "chat:session:gen:"
+_SESSION_CLEAR_COMPAT_PREFIX = "chat:session:clear-compat:"
 _STAGING_KEY_RE = re.compile(r"^chat:(?:history|feedback):.+:migrating:[0-9a-f]{32}$")
 
 # 외부 서비스(예: golden_dataset_service)에서 임포트 가능한 공개 상수.
@@ -642,6 +643,37 @@ return 1
 """
 )
 
+# 이전 UUID generation 마커를 관측값이 바뀌지 않은 경우에만 호환 정수로 원자 정규화한다.
+_ATOMIC_NORMALIZE_CLEAR_MARKER_LUA = (
+    _LUA_COMMON_HELPERS
+    + """
+local gen_key = KEYS[1]
+local compat_key = KEYS[2]
+local expected_marker = ARGV[1]
+local t_gen = _key_type(gen_key)
+local t_compat = _key_type(compat_key)
+if (t_gen ~= "none" and t_gen ~= "string")
+    or (t_compat ~= "none" and t_compat ~= "string") then
+    return -4
+end
+if redis.call("GET", gen_key) ~= expected_marker
+    or string.match(expected_marker, "^%-?%d+$") then
+    return 0
+end
+local ttl = redis.call("PTTL", gen_key)
+redis.call("SET", compat_key, expected_marker .. "|1")
+redis.call("SET", gen_key, "1")
+if ttl > 0 then
+    redis.call("PEXPIRE", compat_key, ttl)
+    redis.call("PEXPIRE", gen_key, ttl)
+else
+    redis.call("PERSIST", compat_key)
+    redis.call("PERSIST", gen_key)
+end
+return 1
+"""
+)
+
 # 세션 히스토리·dedup Set·메타·선언된 소유자 ZSET 역색인을 단일 원자 연산으로 삭제하는 Lua 스크립트 (Redis Cluster KEYS 규약 준수)
 _ATOMIC_CLEAR_HISTORY_LUA = (
     _LUA_COMMON_HELPERS
@@ -652,12 +684,15 @@ local meta_key = KEYS[3]
 local explicit_zset_key = KEYS[4]
 local meta_zset_key = KEYS[5]
 local gen_key = KEYS[6]
+local compat_key = KEYS[7]
 local session_id = ARGV[1]
 local explicit_user_id = ARGV[2]
 local expected_meta_user_id = ARGV[3]
 
 local t_gen = _key_type(gen_key)
-if t_gen ~= "none" and t_gen ~= "string" then
+local t_compat = _key_type(compat_key)
+if (t_gen ~= "none" and t_gen ~= "string")
+    or (t_compat ~= "none" and t_compat ~= "string") then
     return -4
 end
 
@@ -678,14 +713,31 @@ if meta_raw and string.match(meta_raw, "^%s*{") ~= nil then
         end
     end
 end
+if (explicit_user_id ~= "" and _key_type(explicit_zset_key) ~= "none"
+    and _key_type(explicit_zset_key) ~= "zset")
+    or (remove_meta_session and _key_type(meta_zset_key) ~= "none"
+    and _key_type(meta_zset_key) ~= "zset") then
+    return -4
+end
 -- Generation 키는 구버전 INCR clear 스크립트와 계속 호환되어야 한다.
 -- UUID/손상된 값은 정수 카운터로 정규화하고, 카운터를 먼저 갱신해 실패 시
 -- ZSET 삭제 등 부분 변경이 발생하지 않도록 한다.
 local current_generation = redis.call("GET", gen_key)
 if current_generation and not string.match(current_generation, "^%-?%d+$") then
-    redis.call("SET", gen_key, "0")
+    redis.call("SET", compat_key, current_generation .. "|1")
+    redis.call("SET", gen_key, "1")
 end
-redis.call("INCR", gen_key)
+local incremented = redis.pcall("INCR", gen_key)
+if type(incremented) == "table" and incremented.err then
+    redis.call("DEL", compat_key)
+    redis.call("SET", gen_key, "0")
+    incremented = redis.pcall("INCR", gen_key)
+end
+if type(incremented) == "table" and incremented.err then
+    return -4
+end
+redis.call("PERSIST", gen_key)
+redis.call("PERSIST", compat_key)
 if remove_meta_session then
     redis.call("ZREM", meta_zset_key, session_id)
 end
@@ -990,18 +1042,25 @@ local function _hash_digest(hash_key)
     return acc
 end
 
-local function _detect_clear_conflict(gen_key, expected_token, had_meta, had_hist, had_zset, clean_val, clean_hist, clean_zset, clean_sid, expected_owner, synthetic_token, ttl, meta_expiry_ms, hist_expiry_ms, zset_expiry_ms)
+local function _detect_clear_conflict(gen_key, compat_key, expected_token, had_meta, had_hist, had_zset, clean_val, clean_hist, clean_zset, clean_sid, expected_owner, synthetic_token, ttl, meta_expiry_ms, hist_expiry_ms, zset_expiry_ms)
     meta_expiry_ms = tonumber(meta_expiry_ms) or -1
     hist_expiry_ms = tonumber(hist_expiry_ms) or -1
     zset_expiry_ms = tonumber(zset_expiry_ms) or -1
     local cur_token = redis.call("GET", gen_key) or ""
     if cur_token ~= expected_token then
-        return true
+        local compat_type = _key_type(compat_key)
+        if compat_type ~= "none" and compat_type ~= "string" then
+            return true
+        end
+        local compat_value = redis.call("GET", compat_key) or ""
+        if compat_value ~= (expected_token .. "|" .. cur_token) then
+            return true
+        end
     end
     local redis_time = redis.call("TIME")
     local now_ms = tonumber(redis_time[1]) * 1000 + math.floor(tonumber(redis_time[2]) / 1000)
     local function expired_at(expiry_ms)
-        return expiry_ms > 0 and now_ms >= expiry_ms
+        return expiry_ms == -2 or (expiry_ms > 0 and now_ms >= expiry_ms)
     end
     local meta_missing = had_meta == "1" and not clean_val
         and not expired_at(meta_expiry_ms)
@@ -1146,6 +1205,8 @@ local function expiry_ms(key)
     local pttl = redis.call("PTTL", key)
     if pttl == -1 then
         return -1
+    elseif pttl == -2 then
+        return -2
     elseif pttl < 0 then
         return 0
     end
@@ -1171,6 +1232,7 @@ local clean_meta = KEYS[6]
 local raw_zset = KEYS[7]
 local clean_zset = KEYS[8]
 local gen_key = KEYS[9]
+local compat_key = KEYS[10]
 local ttl = tonumber(ARGV[1])
 local expected_owner = ARGV[2] or ""
 local expected_token = ARGV[3] or ""
@@ -1210,7 +1272,7 @@ local v_code = _verify_migration_ownership(
 if v_code ~= 1 then
     return v_code
 end
-if _detect_clear_conflict(gen_key, expected_token, had_meta, had_hist, had_zset, clean_val, clean_hist, clean_zset, clean_sid, expected_owner, synthetic_token, ttl, meta_expiry_ms, hist_expiry_ms, zset_expiry_ms) then
+if _detect_clear_conflict(gen_key, compat_key, expected_token, had_meta, had_hist, had_zset, clean_val, clean_hist, clean_zset, clean_sid, expected_owner, synthetic_token, ttl, meta_expiry_ms, hist_expiry_ms, zset_expiry_ms) then
     redis.call("DEL", raw_dedup)
     return -9
 end
@@ -1247,6 +1309,7 @@ local clean_meta = KEYS[7]
 local raw_zset = KEYS[8]
 local clean_zset = KEYS[9]
 local gen_key = KEYS[10]
+local compat_key = KEYS[11]
 local expected_raw_digest = ARGV[1] or ""
 local expected_clean_digest = ARGV[2] or ""
 local ttl = tonumber(ARGV[3])
@@ -1296,7 +1359,7 @@ if v_code ~= 1 then
     return v_code
 end
 
-if _detect_clear_conflict(gen_key, expected_token, had_meta, had_hist, had_zset, clean_val, clean_hist, clean_zset, clean_sid, expected_owner, synthetic_token, ttl, meta_expiry_ms, hist_expiry_ms, zset_expiry_ms) then
+if _detect_clear_conflict(gen_key, compat_key, expected_token, had_meta, had_hist, had_zset, clean_val, clean_hist, clean_zset, clean_sid, expected_owner, synthetic_token, ttl, meta_expiry_ms, hist_expiry_ms, zset_expiry_ms) then
     redis.call("DEL", temp_hist, raw_hist, raw_dedup)
     return -9
 end
@@ -1414,6 +1477,7 @@ local gen_key = KEYS[5]
 local raw_hist = KEYS[6]
 local raw_dedup = KEYS[7]
 local clean_hist = KEYS[8]
+local compat_key = KEYS[9]
 local clean_sid = ARGV[1]
 local ttl = tonumber(ARGV[2])
 local expected_owner = ARGV[3] or ""
@@ -1453,7 +1517,7 @@ if v_code ~= 1 then
 end
 
 local is_cleared = (force_clear == "1") or _detect_clear_conflict(
-    gen_key, expected_token, had_meta, had_hist, had_zset, clean_val, clean_hist, clean_zset, clean_sid, expected_owner, synthetic_token, ttl,
+    gen_key, compat_key, expected_token, had_meta, had_hist, had_zset, clean_val, clean_hist, clean_zset, clean_sid, expected_owner, synthetic_token, ttl,
     meta_expiry_ms, hist_expiry_ms, zset_expiry_ms
 )
 if is_cleared then
@@ -1881,6 +1945,9 @@ class ChatHistoryService:
     def _clear_gen_key(self, session_id: str) -> str:
         return f"{_SESSION_CLEAR_GEN_PREFIX}{session_id}"
 
+    def _clear_compat_key(self, session_id: str) -> str:
+        return f"{_SESSION_CLEAR_COMPAT_PREFIX}{session_id}"
+
     # ── 저수준 내부 헬퍼 ───────────────────────────────────────
 
     async def _ensure_connected(self, context: str) -> None:
@@ -2136,16 +2203,17 @@ class ChatHistoryService:
         clean_meta = self._session_meta_key(clean_sid)
         gen_key = self._clear_gen_key(clean_sid)
 
+        dedup_contention = False
         for _ in range(_MIGRATION_MAX_RETRIES):
             raw_len = int(await self._redis.llen(raw_hist))
             if raw_len == 0:
                 if await self._redis.exists(raw_dedup):
                     retry_dedup = False
-                    while True:
+                    for _batch in range(_MIGRATION_MAX_RETRIES):
                         dedup_res = int(
                             await self._redis.eval(
                                 _ATOMIC_MIGRATE_EMPTY_HIST_DEDUP_LUA,
-                                9,
+                                10,
                                 raw_hist,
                                 clean_hist,
                                 raw_dedup,
@@ -2155,6 +2223,7 @@ class ChatHistoryService:
                                 raw_zset,
                                 clean_zset,
                                 gen_key,
+                                self._clear_compat_key(clean_sid),
                                 str(self.ttl),
                                 expected_migration_owner,
                                 expected_clear_token,
@@ -2183,7 +2252,10 @@ class ChatHistoryService:
                             dedup_res,
                             wrong_owner_message="History dedup conflict during migration.",
                         )
+                    else:
+                        retry_dedup = True
                     if retry_dedup:
+                        dedup_contention = True
                         continue
                 return 1
 
@@ -2267,7 +2339,7 @@ class ChatHistoryService:
                 commit_res = int(
                     await self._redis.eval(
                         _ATOMIC_COMMIT_MIGRATED_HISTORY_LUA,
-                        10,
+                        11,
                         raw_hist,
                         clean_hist,
                         temp_hist,
@@ -2278,6 +2350,7 @@ class ChatHistoryService:
                         raw_zset,
                         clean_zset,
                         gen_key,
+                        self._clear_compat_key(clean_sid),
                         raw_digest,
                         clean_digest,
                         str(self.ttl),
@@ -2308,6 +2381,8 @@ class ChatHistoryService:
                     wrong_owner_message="History conflict during migration.",
                 )
                 return 1
+        if dedup_contention:
+            return -8
         raise RuntimeError(
             "Failed to migrate session history due to concurrent writes."
         )
@@ -2521,6 +2596,9 @@ class ChatHistoryService:
             )
             if hist_status == -7:
                 return False
+            if hist_status == -8:
+                # A legacy writer is still updating the source set; keep the alias intact for a later retry.
+                return False
             if hist_status == 1 and await self._redis.exists(clean_hist):
                 had_clean_hist = True
 
@@ -2538,7 +2616,7 @@ class ChatHistoryService:
         fin_res = int(
             await self._redis.eval(
                 _ATOMIC_FINALIZE_LEGACY_META_LUA,
-                8,
+                9,
                 raw_meta,
                 clean_meta,
                 raw_zset,
@@ -2547,6 +2625,7 @@ class ChatHistoryService:
                 raw_hist,
                 raw_dedup,
                 clean_hist,
+                self._clear_compat_key(clean_sid),
                 clean_sid,
                 str(self.ttl),
                 effective_owner,
@@ -2770,7 +2849,6 @@ class ChatHistoryService:
             cursor = next_cursor
 
         migrated_count = 0
-        scanned_alias_ids = {clean_sid for clean_sid in session_aliases.values()}
         for raw_sid, clean_sid in session_aliases.items():
             try:
                 if await self._migrate_single_session_alias(raw_sid, clean_sid):
@@ -2792,17 +2870,24 @@ class ChatHistoryService:
             try:
                 marker_value = _decode_str(await self._redis.get(marker_key) or "")
                 if marker_value and not re.fullmatch(r"-?\d+", marker_value):
-                    marker_ttl = int(await self._redis.pttl(marker_key))
-                    await self._redis.set(marker_key, "1")
-                    if marker_ttl > 0:
-                        await self._redis.pexpire(marker_key, marker_ttl)
-                if clean_sid in scanned_alias_ids:
-                    await self._redis.persist(marker_key)
-                else:
-                    await self._redis.expire(marker_key, self.ttl * 2)
+                    normalized = int(
+                        await self._redis.eval(
+                            _ATOMIC_NORMALIZE_CLEAR_MARKER_LUA,
+                            2,
+                            marker_key,
+                            self._clear_compat_key(clean_sid),
+                            marker_value,
+                        )
+                    )
+                    if normalized == -4:
+                        raise TypeError("Clear marker has an unexpected Redis type.")
+                # SCAN is weakly consistent while older writers remain active;
+                # keep tombstones persistent so a missed alias cannot be restored.
+                await self._redis.persist(marker_key)
+                await self._redis.persist(self._clear_compat_key(clean_sid))
             except (redis.exceptions.RedisError, OSError, TypeError, ValueError):
                 logger.warning(
-                    "Could not normalize or bound retention for a clear marker.",
+                    "Could not normalize or retain a clear marker.",
                     extra={"session_id_hash": mask_pii_id(clean_sid)},
                 )
 
@@ -3558,13 +3643,14 @@ class ChatHistoryService:
                 )
                 cleared_raw = await self._redis.eval(
                     _ATOMIC_CLEAR_HISTORY_LUA,
-                    6,
+                    7,
                     self._history_key(clean_session_id),
                     self._dedup_key(clean_session_id),
                     self._session_meta_key(clean_session_id),
                     explicit_zset_key,
                     meta_zset_key,
                     self._clear_gen_key(clean_session_id),
+                    self._clear_compat_key(clean_session_id),
                     clean_session_id,
                     explicit_user_id,
                     meta_owner,
