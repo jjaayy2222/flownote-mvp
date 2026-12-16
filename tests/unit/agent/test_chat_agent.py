@@ -4401,6 +4401,12 @@ class TestChatAgent(unittest.IsolatedAsyncioTestCase):
                         await client.exists(f"chat:history:{overflow_race_raw_sid}"),
                         0,
                     )
+                    self.assertEqual(
+                        await client.llen(f"chat:history:{overflow_race_sid}"), 0
+                    )
+                    self.assertIsNone(
+                        await client.get(f"chat:session:meta:{overflow_race_sid}")
+                    )
 
                     # A clear after an expired preflight deadline is still detected
                     # when the writer records its generation change.
