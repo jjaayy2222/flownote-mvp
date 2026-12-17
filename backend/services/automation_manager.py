@@ -116,7 +116,11 @@ class AutomationManager:
     def _rule_from_db_row(row: sqlite3.Row) -> AutomationRule:
         """Validate a SQLite row through the public AutomationRule model."""
         is_active = row["is_active"]
-        if is_active not in (0, 1):
+        if (
+            isinstance(is_active, bool)
+            or not isinstance(is_active, int)
+            or is_active not in (0, 1)
+        ):
             raise ValueError("Stored automation rule has an invalid active flag.")
         data = {
             "rule_id": row["rule_id"],
@@ -525,6 +529,15 @@ class AutomationManager:
                 with closing(self._connect_rules_db()) as connection:
                     with connection:
                         connection.execute("BEGIN IMMEDIATE")
+                        (
+                            _,
+                            name,
+                            task_type,
+                            conditions_json,
+                            actions_json,
+                            is_active,
+                            _,
+                        ) = self._rule_db_values(updated_rule)
                         cursor = connection.execute(
                             """
                             UPDATE automation_rules
@@ -532,15 +545,35 @@ class AutomationManager:
                                 is_active = ?, updated_at = CURRENT_TIMESTAMP
                             WHERE rule_id = ?
                             """,
-                            self._rule_db_values(updated_rule)[1:] + (rule_id,),
+                            (
+                                name,
+                                task_type,
+                                conditions_json,
+                                actions_json,
+                                is_active,
+                                rule_id,
+                            ),
                         )
                         if cursor.rowcount == 0:
                             return None
+                        row = connection.execute(
+                            """
+                            SELECT
+                                rule_id, name, task_type, conditions_json,
+                                actions_json, is_active, created_at
+                            FROM automation_rules
+                            WHERE rule_id = ?
+                            """,
+                            (rule_id,),
+                        ).fetchone()
+                        if row is None:
+                            return None
+                        persisted_rule = self._rule_from_db_row(row)
             except sqlite3.Error as exc:
                 self._log_rules_db_error("update_automation_rule", exc)
                 raise
             logger.info("[AUTOMATION] 규칙 수정 완료")
-            return updated_rule
+            return persisted_rule
 
     def delete_automation_rule(self, rule_id: str) -> bool:
         """
