@@ -1,16 +1,19 @@
 # tests/unit/test_automation_manager_unit.py
 
 """
-Unit tests for AutomationManager defensive coding enhancements (#12.3.29).
+Unit tests for AutomationManager defensive coding & SQLite rule persistence.
 Covers:
 - _read_jsonl_logs(): Null/type safety, non-dict validation, log spam prevention (summary warning), OSError handling
-- _load_all_rules() / _persist_all_rules(): malformed rule recovery, summary warning, atomic file write & cleanup
-- Rule CRUD: Null/empty rule_id checks, duplicate prevention, non-existent rule handling
+- _load_all_rules() / _migrate_legacy_rules(): SQLite malformed rule recovery, summary warning, legacy JSONL migration & backup
+- Rule CRUD: Null/empty rule_id checks, duplicate prevention, SQLite update binding & created_at preservation, non-existent rule handling
 - Log and history queries: Enum & str conversion safety, invalid record skipping with summary warning
 """
 
 import json
 import logging
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -54,6 +57,7 @@ def mock_automation_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "reclass_log": reclass_log,
         "archive_log": archive_log,
         "rules_file": rules_file,
+        "rules_db": rules_file.with_suffix(".db"),
         "manager": manager,
     }
 
@@ -140,23 +144,104 @@ def test_read_jsonl_logs_oserror_handled_safely(mock_automation_env):
 
 
 # ============================================================================
-# 2. _load_all_rules() / _persist_all_rules() 방어 코드 검증
+# 2. _load_all_rules() / _migrate_legacy_rules() SQLite 방어 코드 검증
 # ============================================================================
 
 
 def test_load_all_rules_skips_malformed_with_summary_log(mock_automation_env, caplog):
-    """규칙 파일 로드 시 손상된 항목을 건너뛰고 요약 로그 1회 출력"""
+    """SQLite 규칙 로드 시 손상된 레코드를 건너뛰고 요약 로그 1회 출력"""
     manager = mock_automation_env["manager"]
-    rules_file = mock_automation_env["rules_file"]
+    rules_db = mock_automation_env["rules_db"]
 
     valid_rule = AutomationRule(
         rule_id="rule-valid-1",
         name="Valid Rule",
         task_type=AutomationTaskType.ARCHIVING,
     )
+    manager.create_automation_rule(valid_rule)
 
+    malformed_rows = [
+        (
+            "rule-bad-json",
+            "Bad JSON",
+            AutomationTaskType.ARCHIVING.value,
+            "{invalid json",
+            "{}",
+            1,
+            datetime.now(timezone.utc).isoformat(),
+        ),
+        (
+            "rule-bad-active",
+            "Bad Active",
+            AutomationTaskType.ARCHIVING.value,
+            "{}",
+            "{}",
+            2,
+            datetime.now(timezone.utc).isoformat(),
+        ),
+        (
+            "rule-bad-task",
+            "Bad Task",
+            "unknown_task_type",
+            "{}",
+            "{}",
+            1,
+            datetime.now(timezone.utc).isoformat(),
+        ),
+    ]
+    with closing(sqlite3.connect(rules_db)) as conn:
+        with conn:
+            conn.executemany(
+                """
+                INSERT INTO automation_rules
+                    (rule_id, name, task_type, conditions_json, actions_json, is_active, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                malformed_rows,
+            )
+
+    with caplog.at_level(logging.WARNING):
+        rules = manager.get_automation_rules()
+
+    assert len(rules) == 1
+    assert rules[0].rule_id == "rule-valid-1"
+
+    summary_logs = [
+        r
+        for r in caplog.records
+        if r.getMessage() == "SQLite automation rule records failed validation."
+    ]
+    assert len(summary_logs) == 1
+    assert getattr(summary_logs[0], "action", None) == "load_automation_rules"
+    assert getattr(summary_logs[0], "malformed_count", None) == 3
+    assert "rule-bad-" not in summary_logs[0].getMessage()
+
+
+def test_migrate_legacy_rules_and_sqlite_persistence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """최초 실행 시 레거시 JSONL 이관(손상 행 스킵·요약 로그·백업) 및 SQLite 영속성 검증"""
+    import backend.services.automation_manager as am
+
+    log_dir = tmp_path / "legacy_migration_logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    rules_file = log_dir / "automation_rules.jsonl"
+    rules_db = rules_file.with_suffix(".db")
+    backup_file = rules_file.with_name(f"{rules_file.name}.migrated")
+
+    monkeypatch.setattr(am, "LOG_DIR", log_dir)
+    monkeypatch.setattr(am, "AUTO_LOG_FILE", log_dir / "automation.jsonl")
+    monkeypatch.setattr(am, "RECLASS_LOG_FILE", log_dir / "reclassification.jsonl")
+    monkeypatch.setattr(am, "ARCHIVE_LOG_FILE", log_dir / "archiving.jsonl")
+    monkeypatch.setattr(am, "RULES_FILE", rules_file)
+
+    legacy_rule = AutomationRule(
+        rule_id="legacy-rule-1",
+        name="Legacy Rule 1",
+        task_type=AutomationTaskType.RECLASSIFICATION,
+    )
     lines = [
-        valid_rule.model_dump_json(),
+        legacy_rule.model_dump_json(),
         "invalid json line",
         json.dumps({"rule_id": "incomplete"}),  # 필수 필드(name, task_type) 누락
         json.dumps("plain string"),  # 비-dict
@@ -164,42 +249,31 @@ def test_load_all_rules_skips_malformed_with_summary_log(mock_automation_env, ca
     rules_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     with caplog.at_level(logging.WARNING):
-        rules = manager._load_all_rules()
+        manager = AutomationManager()
 
+    assert rules_db.exists()
+    assert not rules_file.exists()
+    assert backup_file.exists()
+
+    rules = manager.get_automation_rules()
     assert len(rules) == 1
-    assert rules[0].rule_id == "rule-valid-1"
+    assert rules[0].rule_id == "legacy-rule-1"
 
-    summary_logs = [r for r in caplog.records if "_load_all_rules:" in r.getMessage()]
-    assert len(summary_logs) == 1
-    assert "3 malformed rule entry(ies) skipped" in summary_logs[0].getMessage()
+    migration_logs = [
+        r
+        for r in caplog.records
+        if r.getMessage()
+        == "Legacy automation rules migration skipped malformed entries."
+    ]
+    assert len(migration_logs) == 1
+    assert getattr(migration_logs[0], "malformed_count", None) == 3
+    assert getattr(migration_logs[0], "imported_count", None) == 1
 
-
-def test_persist_all_rules_atomic_and_validation(mock_automation_env):
-    """원자적 저장 실패 시 임시 파일 정리 및 비정상 인자 방어"""
-    manager = mock_automation_env["manager"]
-    rules_file = mock_automation_env["rules_file"]
-
-    # None 입력 방어
-    with pytest.raises(ValueError, match="rules list cannot be None"):
-        manager._persist_all_rules(None)
-
-    # 비-AutomationRule 인자 방어
-    with pytest.raises(TypeError, match="Expected AutomationRule"):
-        manager._persist_all_rules([{"rule_id": "fake"}])
-
-    # 정상 저장 확인
-    rule = AutomationRule(
-        rule_id="r1", name="R1", task_type=AutomationTaskType.RECLASSIFICATION
-    )
-    manager._persist_all_rules([rule])
-    assert rules_file.exists()
-    assert not rules_file.with_suffix(".tmp").exists()
-
-    # 원자적 교체 중 OSError 발생 시 .tmp 파일 정리 확인
-    with patch.object(Path, "replace", side_effect=OSError("Permission denied")):
-        with pytest.raises(OSError):
-            manager._persist_all_rules([rule])
-        assert not rules_file.with_suffix(".tmp").exists()
+    # 재초기화 시 멱등성 및 SQLite 영속성 유지 확인
+    second_manager = AutomationManager()
+    assert [r.rule_id for r in second_manager.get_automation_rules()] == [
+        "legacy-rule-1"
+    ]
 
 
 # ============================================================================
@@ -208,7 +282,7 @@ def test_persist_all_rules_atomic_and_validation(mock_automation_env):
 
 
 def test_create_automation_rule_validation(mock_automation_env):
-    """규칙 생성 시 Null/타입 검증 및 중복 ID 방어"""
+    """규칙 생성 시 Null/타입 검증 및 중복 ID 방어 (PII 안전 오류 메시지)"""
     manager = mock_automation_env["manager"]
 
     # None 및 비-AutomationRule 방어
@@ -227,18 +301,27 @@ def test_create_automation_rule_validation(mock_automation_env):
     created = manager.create_automation_rule(rule1)
     assert created.rule_id == "r-unique-1"
 
-    # 중복 ID 생성 시 ValueError 발생
-    with pytest.raises(ValueError, match="Rule already exists: r-unique-1"):
+    # 중복 ID 생성 시 ValueError 발생 (ID 노출 없이 일반화된 메시지 반환)
+    with pytest.raises(ValueError, match=r"^Rule already exists\.$") as exc_info:
         manager.create_automation_rule(rule1)
+    assert "r-unique-1" not in str(exc_info.value)
+    assert len(manager.get_automation_rules()) == 1
 
 
 def test_update_automation_rule_validation(mock_automation_env):
-    """규칙 수정 시 입력값 검증 및 존재하지 않는 rule_id 안전 처리"""
+    """규칙 수정 시 입력값 검증, SQLite 6-바인딩 갱신 및 created_at 보존 확인"""
     manager = mock_automation_env["manager"]
 
     # 유효하지 않은 rule_id
+    original_created_at = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
     rule = AutomationRule(
-        rule_id="r1", name="Rule 1", task_type=AutomationTaskType.ARCHIVING
+        rule_id="r1",
+        name="Rule 1",
+        task_type=AutomationTaskType.ARCHIVING,
+        conditions={"min_age_days": 30},
+        actions={"move_to": "Archive"},
+        is_active=True,
+        created_at=original_created_at,
     )
     with pytest.raises(ValueError, match="rule_id must not be empty"):
         manager.update_automation_rule("", rule)
@@ -258,11 +341,25 @@ def test_update_automation_rule_validation(mock_automation_env):
         rule_id="r1_mismatched",
         name="Updated Name",
         task_type=AutomationTaskType.REPORTING,
+        conditions={"schedule": "weekly"},
+        actions={"format": "markdown"},
+        is_active=False,
+        created_at=datetime(2026, 12, 18, 0, 0, 0, tzinfo=timezone.utc),
     )
     res = manager.update_automation_rule("r1", updated_rule)
     assert res is not None
     assert res.rule_id == "r1"  # 경로 ID와 정합성 일치
     assert res.name == "Updated Name"
+    assert res.task_type == AutomationTaskType.REPORTING
+    assert res.conditions == {"schedule": "weekly"}
+    assert res.actions == {"format": "markdown"}
+    assert res.is_active is False
+    assert res.created_at == original_created_at  # DB 기존 created_at 보존
+
+    # SQLite 재조회 결과와 일치 확인
+    persisted = manager.get_automation_rules()
+    assert len(persisted) == 1
+    assert persisted[0] == res
 
 
 def test_delete_automation_rule_validation(mock_automation_env):
