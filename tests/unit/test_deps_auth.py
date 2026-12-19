@@ -98,13 +98,13 @@ class TestJWTTokenVerification:
         assert exc_info.value.status_code == status.HTTP_401_UNAUTHORIZED
         assert exc_info.value.detail == "Could not validate credentials"
 
-    def test_verify_token_empty_or_whitespace(self):
+    @pytest.mark.parametrize("empty_val", ["", "   ", "\t\n"])
+    def test_verify_token_empty_or_whitespace(self, empty_val):
         """빈 문자열 또는 공백만 있는 토큰 검증 시 401 반환 검증."""
-        for empty_val in ["", "   ", "\t\n"]:
-            with pytest.raises(HTTPException) as exc_info:
-                verify_token(empty_val)
-            assert exc_info.value.status_code == status.HTTP_401_UNAUTHORIZED
-            assert exc_info.value.detail == "Authentication token is missing"
+        with pytest.raises(HTTPException) as exc_info:
+            verify_token(empty_val)
+        assert exc_info.value.status_code == status.HTTP_401_UNAUTHORIZED
+        assert exc_info.value.detail == "Authentication token is missing"
 
     def test_verify_token_missing_subject_and_id(self):
         """사용자 식별 정보(id, sub, username)가 전혀 없는 토큰 거부 검증."""
@@ -168,21 +168,23 @@ class TestAuthConfigValidation:
         with pytest.raises(ValueError, match="too short"):
             AuthConfig.validate_config()
 
-    def test_validate_config_production_rejects_insecure_placeholder(self, monkeypatch):
-        """운영 환경에서 기본 placeholder 및 취약한 키 거부 확인 (대소문자 무관 검사)."""
-        monkeypatch.setenv("ENVIRONMENT", "production")
-
-        # 소문자, 대문자, 혼합 대소문자 변형 모두 거부되는지 확인 (PR#1872 댓글 1)
-        insecure_variations = [
+    @pytest.mark.parametrize(
+        "bad_secret",
+        [
             "your-secret-key-at-least-32-chars-long",
             "YOUR-SECRET-KEY-at-least-32-chars-long",
             "Your-Secret-Key-production-suffix-123456",
             "changeme-production-secret-value-longer-than-32",
-        ]
-        for bad_secret in insecure_variations:
-            monkeypatch.setenv("JWT_SECRET_KEY", bad_secret)
-            with pytest.raises(ValueError, match="known insecure placeholder"):
-                AuthConfig.validate_config()
+        ],
+    )
+    def test_validate_config_production_rejects_insecure_placeholder(
+        self, monkeypatch, bad_secret
+    ):
+        """운영 환경에서 기본 placeholder 및 취약한 키 거부 확인 (대소문자 무관 검사)."""
+        monkeypatch.setenv("ENVIRONMENT", "production")
+        monkeypatch.setenv("JWT_SECRET_KEY", bad_secret)
+        with pytest.raises(ValueError, match="known insecure placeholder"):
+            AuthConfig.validate_config()
 
     def test_validate_config_algorithm_length_enforcement(self, monkeypatch):
         """선택된 HMAC 알고리즘에 따른 최소 키 길이 검증 (PR#1872 댓글 2, RFC 7518 §3.2)."""
@@ -219,19 +221,16 @@ class TestAuthConfigValidation:
         )
         AuthConfig.validate_config()
 
+    @pytest.mark.parametrize("invalid_algo", ["none", "NONE", "RS256", "DES"])
     def test_validate_config_rejects_unsupported_or_insecure_algorithms(
-        self, monkeypatch
+        self, monkeypatch, invalid_algo
     ):
         """none 알고리즘 및 미지원 알고리즘 거부 확인 (CVE-2015-9235 방지)."""
         monkeypatch.setenv("ENVIRONMENT", "production")
         monkeypatch.setenv("JWT_SECRET_KEY", "a" * 64)
-
-        for invalid_algo in ["none", "NONE", "RS256", "DES"]:
-            monkeypatch.setenv("JWT_ALGORITHM", invalid_algo)
-            with pytest.raises(
-                ValueError, match="Unsupported or insecure JWT_ALGORITHM"
-            ):
-                AuthConfig.validate_config()
+        monkeypatch.setenv("JWT_ALGORITHM", invalid_algo)
+        with pytest.raises(ValueError, match="Unsupported or insecure JWT_ALGORITHM"):
+            AuthConfig.validate_config()
 
     def test_validate_config_production_accepts_strong_secret(self, monkeypatch):
         """운영 환경에서 32자 이상의 안전한 시크릿 통과 확인."""

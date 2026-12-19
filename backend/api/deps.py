@@ -86,7 +86,7 @@ def create_access_token(
             minutes=AuthConfig.JWT_ACCESS_TOKEN_EXPIRE_MINUTES
         )
 
-    to_encode.update({"exp": expire, "iat": now})
+    to_encode |= {"exp": expire, "iat": now}
     return jwt.encode(to_encode, secret_key, algorithm=AuthConfig.get_jwt_algorithm())
 
 
