@@ -3,7 +3,7 @@
 import datetime
 import logging
 from datetime import timezone
-from typing import Any, Callable, Dict, NamedTuple, Optional, Union
+from typing import Annotated, Any, Callable, Dict, NamedTuple, Optional, Union
 
 import jwt
 from fastapi import (
@@ -212,10 +212,10 @@ def get_current_user(
 
 async def get_current_user_ws(
     websocket: WebSocket,
-    authorization: Optional[str] = Header(None, alias="Authorization"),
-    sec_websocket_protocol: Optional[str] = Header(
-        None, alias="Sec-WebSocket-Protocol"
-    ),
+    authorization: Annotated[Optional[str], Header(alias="Authorization")] = None,
+    sec_websocket_protocol: Annotated[
+        Optional[str], Header(alias="Sec-WebSocket-Protocol")
+    ] = None,
 ) -> Dict[str, Any]:
     """
     WebSocket 연결 시 HTTP 헤더(Authorization 또는 Sec-WebSocket-Protocol)를 통해 전달된
@@ -251,14 +251,20 @@ async def get_current_user_ws(
         )
 
     # 2. 헤더에서 토큰 추출 (Authorization 우선, Sec-WebSocket-Protocol 차선)
-    token: Optional[str] = authorization
+    token: Optional[str] = authorization if isinstance(authorization, str) else None
     if not token and hasattr(websocket, "headers"):
-        token = websocket.headers.get("authorization")
+        header_auth = websocket.headers.get("authorization")
+        if isinstance(header_auth, str):
+            token = header_auth
 
     if not token:
-        protocol_header = sec_websocket_protocol
+        protocol_header = (
+            sec_websocket_protocol if isinstance(sec_websocket_protocol, str) else None
+        )
         if not protocol_header and hasattr(websocket, "headers"):
-            protocol_header = websocket.headers.get("sec-websocket-protocol")
+            header_proto = websocket.headers.get("sec-websocket-protocol")
+            if isinstance(header_proto, str):
+                protocol_header = header_proto
 
         if protocol_header:
             # "Bearer, <token>" 또는 "access_token, <token>" 또는 단독 "<token>" 파싱

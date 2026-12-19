@@ -324,10 +324,23 @@ class TestFastAPIDependencies:
         mock_ws.headers = {}
 
         with pytest.raises(WebSocketException) as exc_info:
-            await get_current_user_ws(websocket=mock_ws, authorization=None)
+            await get_current_user_ws(websocket=mock_ws)
 
         assert exc_info.value.code == status.WS_1008_POLICY_VIOLATION
         assert exc_info.value.reason == "Missing authentication header"
+
+    @pytest.mark.asyncio
+    async def test_get_current_user_ws_header_fallback_without_di(self):
+        """FastAPI DI 없이 직접 호출 시 websocket.headers 폴백으로 인증 성공 검증."""
+        payload = {"id": 4, "username": "direct_ws_user", "role": "user"}
+        token = create_access_token(payload)
+        mock_ws = MagicMock()
+        mock_ws.query_params = {}
+        mock_ws.headers = {"sec-websocket-protocol": f"access_token, {token}"}
+
+        user = await get_current_user_ws(websocket=mock_ws)
+        assert user["id"] == 4
+        assert user["username"] == "direct_ws_user"
 
 
 class TestAppConfigEnvironmentRouting:
@@ -414,7 +427,9 @@ class TestWebSocketCloseReasonSanitization:
         malicious_reason = (
             "normal_close\r\n2026-10-12 00:00:00 [INFO] Fake log injection line\n"
         )
-        sanitized = ConnectionManager.sanitize_close_reason(malicious_reason)
+        sanitized = ConnectionManager.sanitize_close_reason(
+            malicious_reason, max_len=120
+        )
 
         assert "\r" not in sanitized
         assert "\n" not in sanitized
@@ -424,12 +439,20 @@ class TestWebSocketCloseReasonSanitization:
     def test_sanitize_close_reason_masks_tokens_and_emails(self):
         """개인정보(이메일, Bearer 토큰)가 로그에 노출되지 않고 마스킹되는지 검증."""
         reason_with_pii = "User test.user@example.com disconnected after using Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.token"
-        sanitized = ConnectionManager.sanitize_close_reason(reason_with_pii)
+        sanitized = ConnectionManager.sanitize_close_reason(
+            reason_with_pii, max_len=120
+        )
 
         assert "test.user@example.com" not in sanitized
         assert "[EMAIL_REDACTED]" in sanitized
         assert "eyJhbGciOi" not in sanitized
         assert "Bearer [REDACTED]" in sanitized
+
+        # 기본 max_len(50) 축약 시에도 마스킹이 먼저 적용되어 PII/토큰이 노출되지 않는지 검증
+        truncated = ConnectionManager.sanitize_close_reason(reason_with_pii)
+        assert "test.user@example.com" not in truncated
+        assert "eyJhbGciOi" not in truncated
+        assert "[EMAIL_REDACTED]" in truncated
 
     def test_sanitize_close_reason_truncates_oversized_payloads(self):
         """과도하게 긴 종료 사유가 기본 50자로 안전하게 축약되는지 검증."""

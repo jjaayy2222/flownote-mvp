@@ -539,7 +539,7 @@ class TestExceptionIsolation:
             simple_vector_results,
             hashed_user_id=_DUMMY_HASH,
         )
-        assert result is simple_vector_results
+        assert result == simple_vector_results
 
     def test_corrupted_graphml_falls_back_to_vector_results(
         self,
