@@ -387,6 +387,70 @@ async def test_extract_and_serialize_golden_dataset_success(
     assert len(summary_logs) == 1
     assert getattr(summary_logs[0], "joined_count", 0) == 1
     assert getattr(summary_logs[0], "skipped_unmatched", 0) == 1
+    assert getattr(summary_logs[0], "file_name", None) == jsonl_files[0].name
+
+    parser_logs = [
+        r
+        for r in caplog.records
+        if "Successfully serialized dataset to JSONL" in r.getMessage()
+    ]
+    assert len(parser_logs) == 1
+    assert getattr(parser_logs[0], "file_name", None) == jsonl_files[0].name
+
+
+def test_serialize_to_jsonl_logging_extra_safe_on_fallback_and_error(tmp_path, caplog):
+    """
+    finetune_parser.serialize_to_jsonl()이 fallback 요약 경고(strict_alert) 및
+    예외 로깅 시 LogRecord 예약 키('filename') 충돌 없이 'file_name'을 기록하는지 검증.
+    """
+    from datetime import datetime, timezone
+
+    from backend.utils.finetune_parser import serialize_to_jsonl
+
+    out_file = tmp_path / "fallback_dataset.jsonl"
+    dataset = [
+        {
+            "messages": [{"role": "user", "content": "hi"}],
+            "created_at": datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc),
+            "session_id": "session-raw-secret",
+        }
+    ]
+
+    with caplog.at_level(logging.INFO):
+        saved = serialize_to_jsonl(
+            dataset=dataset,
+            output_filepath=str(out_file),
+            pii_fields=["session_id"],
+            strict_alert=True,
+        )
+
+    assert saved == str(out_file.resolve())
+    warning_logs = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING
+        and "Non-serializable types encountered" in r.getMessage()
+    ]
+    assert len(warning_logs) == 1
+    assert getattr(warning_logs[0], "file_name", None) == out_file.name
+    assert getattr(warning_logs[0], "fallback_counts", None) == {"datetime": 1}
+
+    caplog.clear()
+    with patch("builtins.open", side_effect=OSError("disk full")), caplog.at_level(
+        logging.ERROR
+    ):
+        with pytest.raises(OSError, match="disk full"):
+            serialize_to_jsonl(dataset=dataset, output_filepath=str(out_file))
+
+    error_logs = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.ERROR
+        and "Failed to serialize dataset to JSONL" in r.getMessage()
+    ]
+    assert len(error_logs) == 1
+    assert getattr(error_logs[0], "file_name", None) == out_file.name
+    assert getattr(error_logs[0], "error_type", None) == "OSError"
 
 
 @pytest.mark.asyncio
@@ -712,8 +776,8 @@ async def test_process_stream_events_no_partial_commit_on_error():
     # error SSE가 클라이언트에 전달되었는지 확인
     assert any("error" in e for e in collected_events), "error SSE가 발행되어야 합니다"
     # done SSE는 발행되지 않아야 함 (stream_completed=False)
-    assert not any(
-        '"done"' in e for e in collected_events
+    assert all(
+        "[DONE]" not in e for e in collected_events
     ), "실패한 스트림에서 done SSE는 발행되지 않아야 합니다"
 
     # --- 2차 시도 (재시도): 완전한 스트림 성공 → 히스토리 저장 ---
@@ -753,5 +817,5 @@ async def test_process_stream_events_no_partial_commit_on_error():
         mock_history_service.add_message.call_count == 2
     ), "재시도 성공 시 user + assistant 메시지가 각 1회씩 저장되어야 합니다"
     assert any(
-        "done" in e for e in collected_events2
+        "[DONE]" in e for e in collected_events2
     ), "성공한 스트림에서 done SSE가 발행되어야 합니다"
