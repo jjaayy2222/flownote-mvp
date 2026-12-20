@@ -50,6 +50,49 @@ _MIN_ALIAS_MIGRATION_INTERVAL_MINUTES = 1
 _MAX_ALIAS_MIGRATION_INTERVAL_MINUTES = 1440
 
 
+def _extract_non_empty_content(msg: Any) -> Optional[str]:
+    """메시지 객체에서 공백이 아닌 문자열 content를 추출합니다."""
+    content = getattr(msg, "content", None)
+    if not isinstance(content, str):
+        return None
+    stripped = content.strip()
+    return stripped or None
+
+
+def _find_user_question_for_assistant(
+    history: list[ChatMessage],
+    matched_idx: int,
+    matched_assistant: ChatMessage,
+) -> Optional[str]:
+    """turn_id 정확 매칭 또는 직전 user 메시지 역탐색으로 질문을 복원합니다."""
+    assistant_turn_id = getattr(matched_assistant, "turn_id", None)
+    if assistant_turn_id and assistant_turn_id.strip():
+        # turn_id가 있으면: 같은 turn_id를 가진 user 메시지를 직접 검색
+        expected_turn_id = assistant_turn_id.strip()
+        candidates = (
+            msg
+            for msg in history
+            if getattr(msg, "role", None) == "user"
+            and getattr(msg, "turn_id", None) == expected_turn_id
+        )
+    else:
+        # turn_id가 없으면 (활성 전 데이터): assistant 직전의 user 메시지 fallback
+        candidates = (
+            history[idx]
+            for idx in reversed(range(matched_idx))
+            if getattr(history[idx], "role", None) == "user"
+        )
+
+    return next(
+        (
+            content
+            for msg in candidates
+            if (content := _extract_non_empty_content(msg)) is not None
+        ),
+        None,
+    )
+
+
 async def _resolve_qa_context(
     fb: FeedbackDataPoint,
     chat_history_service: Optional[ChatHistoryService] = None,
@@ -108,17 +151,20 @@ async def _resolve_qa_context(
     if not history:
         return "", "", False
 
-    matched_idx: Optional[int] = None
-
     # 1순위: message_id 정확 매칭 (fallback 없음 — 보안 정책)
     # 다른 사용자 세션의 데이터가 조작된 message_id로 유입되는 것을 방지합니다.
-    for idx, msg in enumerate(history):
-        if (
-            getattr(msg, "role", None) == "assistant"
-            and getattr(msg, "message_id", None) == fb.message_id.strip()
-        ):
-            matched_idx = idx
-            break
+    target_message_id = fb.message_id.strip()
+    matched_idx: Optional[int] = next(
+        (
+            idx
+            for idx, msg in enumerate(history)
+            if (
+                getattr(msg, "role", None) == "assistant"
+                and getattr(msg, "message_id", None) == target_message_id
+            )
+        ),
+        None,
+    )
 
     if matched_idx is None:
         # 정확 매칭 실패 — 다른 메시지로 fallback 하지 않고 바로 실패 련턴
@@ -130,36 +176,15 @@ async def _resolve_qa_context(
         return "", "", False
 
     matched_assistant = history[matched_idx]
-    ans_content = getattr(matched_assistant, "content", None)
-    if not ans_content or not str(ans_content).strip():
+    resolved_a = _extract_non_empty_content(matched_assistant)
+    if not resolved_a:
         return "", "", False
-
-    resolved_a = str(ans_content).strip()
 
     # 사용자 질문 복원: turn_id 기반 매칭 (Comment 6 대응)
     # 동시 스트림이 같은 세션에 동시 저장되더라도 올바른 Q를 가리킵니다.
-    resolved_q: Optional[str] = None
-    assistant_turn_id = getattr(matched_assistant, "turn_id", None)
-
-    if assistant_turn_id and assistant_turn_id.strip():
-        # turn_id가 있으면: 같은 turn_id를 가진 user 메시지를 직접 검색
-        for msg in history:
-            if (
-                getattr(msg, "role", None) == "user"
-                and getattr(msg, "turn_id", None) == assistant_turn_id.strip()
-            ):
-                q_candidate = getattr(msg, "content", None)
-                if q_candidate and str(q_candidate).strip():
-                    resolved_q = str(q_candidate).strip()
-                    break
-    else:
-        # turn_id가 없으면 (활성 전 데이터): assistant 직전의 user 메시지 fallback
-        for idx in reversed(range(0, matched_idx)):
-            if getattr(history[idx], "role", None) == "user":
-                q_candidate = getattr(history[idx], "content", None)
-                if q_candidate and str(q_candidate).strip():
-                    resolved_q = str(q_candidate).strip()
-                    break
+    resolved_q = _find_user_question_for_assistant(
+        history, matched_idx, matched_assistant
+    )
 
     if not resolved_q:
         # 연결할 질문이 없으면 조인 실패 — 피드백 텍스트를 가짜 질문으로 대체하지 않음 (Comment 5)
@@ -259,7 +284,7 @@ async def extract_and_serialize_golden_dataset():
         logger.info(
             "[OBS] Daily golden dataset extraction completed successfully.",
             extra={
-                "filename": Path(saved_path).name,
+                "file_name": Path(saved_path).name,
                 "dataset_size": len(dataset),
                 "joined_count": joined_count,
                 "skipped_unmatched": skipped_unmatched,
