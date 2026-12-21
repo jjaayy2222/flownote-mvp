@@ -468,7 +468,7 @@ async def test_extract_and_serialize_golden_dataset_no_feedbacks(
         await ss.extract_and_serialize_golden_dataset()
 
     # 파일이 생성되지 않아야 함
-    assert not out_dir.exists() or len(list(out_dir.glob("*.jsonl"))) == 0
+    assert not out_dir.exists() or not list(out_dir.glob("*.jsonl"))
     assert any(
         "No positive feedbacks found today" in r.getMessage() for r in caplog.records
     )
