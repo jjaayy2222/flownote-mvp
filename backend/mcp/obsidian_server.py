@@ -170,6 +170,24 @@ class ObsidianSyncService(SyncServiceBase):
         except (OSError, ValueError):
             return None
 
+    async def _write_local_file(
+        self, local_path: Path, content: str, internal_file_id: str
+    ) -> bool:
+        """원격 변경 내용을 로컬 매핑 파일에 반영한다."""
+        try:
+            async with aiofiles.open(local_path, mode="w", encoding="utf-8") as file:
+                await file.write(content)
+            return True
+        except (OSError, UnicodeEncodeError) as exc:
+            meta = build_meta(
+                {
+                    "action": "pull_file_to_local",
+                    "file_id": get_safe_file_id(internal_file_id),
+                }
+            )
+            log_agent_error(logger, "Failed to apply remote file change", exc, meta)
+            return False
+
     async def _sync_mapped_file(self, external_path: Path) -> Optional[SyncConflict]:
         """매핑된 파일을 3-way 비교하고 단일 측 변경을 반대편에 반영한다."""
         manager = get_sync_map_manager()
@@ -213,27 +231,16 @@ class ObsidianSyncService(SyncServiceBase):
                 last_synced_hash=last_synced_hash,
             )
 
+        synced_hash = local_hash
         if local_hash != remote_hash:
             if local_changed:
                 synced = await self.push_file(str(external_path), local_content)
+                synced_hash = local_hash
             else:
-                try:
-                    async with aiofiles.open(
-                        local_path, mode="w", encoding="utf-8"
-                    ) as file:
-                        await file.write(remote_content)
-                    synced = True
-                except (OSError, UnicodeEncodeError) as exc:
-                    meta = build_meta(
-                        {
-                            "action": "pull_file_to_local",
-                            "file_id": get_safe_file_id(mapping.internal_file_id),
-                        }
-                    )
-                    log_agent_error(
-                        logger, "Failed to apply remote file change", exc, meta
-                    )
-                    synced = False
+                synced = await self._write_local_file(
+                    local_path, remote_content, mapping.internal_file_id
+                )
+                synced_hash = remote_hash
             if not synced:
                 return None
 
@@ -242,7 +249,7 @@ class ObsidianSyncService(SyncServiceBase):
             internal_id=mapping.internal_file_id,
             external_path=str(external_path),
             tool_type=self.tool_type,
-            current_hash=remote_hash,
+            current_hash=synced_hash,
         )
         return None
 
@@ -279,7 +286,7 @@ class ObsidianSyncService(SyncServiceBase):
             async with aiofiles.open(path, mode="r", encoding="utf-8") as f:
                 return await f.read()
         except (OSError, UnicodeDecodeError) as e:
-            meta = build_meta({"action": "pull_file", "filename": path.name})
+            meta = build_meta({"action": "pull_file", "file_name": path.name})
             log_agent_error(logger, "Failed to pull file", e, meta)
             return None
 
@@ -295,6 +302,6 @@ class ObsidianSyncService(SyncServiceBase):
             logger.info("Saved file to Obsidian: %s", target_path.name)
             return True
         except (OSError, UnicodeEncodeError) as e:
-            meta = build_meta({"action": "push_file", "filename": target_path.name})
+            meta = build_meta({"action": "push_file", "file_name": target_path.name})
             log_agent_error(logger, "Failed to push file", e, meta)
             return False

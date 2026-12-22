@@ -47,7 +47,13 @@ async def test_sync_all_pushes_local_only_change_and_advances_mapping(setup_sync
     assert remote_file.read_text(encoding="utf-8") == "local update"
     mapping = manager.get_mapping_by_internal_id(str(local_file))
     assert mapping is not None
-    assert mapping.last_synced_hash == service.calculate_file_hash("local update")
+    expected_hash = service.calculate_file_hash("local update")
+    assert mapping.last_synced_hash == expected_hash
+    # 이후 재실행 시 이미 동기화된 상태이므로 추가 변경/충돌 없이 멱등 유지
+    assert await service.sync_all() == []
+    refreshed = manager.get_mapping_by_internal_id(str(local_file))
+    assert refreshed is not None
+    assert refreshed.last_synced_hash == expected_hash
 
 
 @pytest.mark.asyncio
@@ -90,3 +96,35 @@ async def test_sync_all_ignores_unmapped_markdown(setup_sync):
     (remote_file.parent / "unmapped.md").write_text("untracked", encoding="utf-8")
 
     assert await service.sync_all() == []
+
+
+@pytest.mark.asyncio
+async def test_sync_all_preserves_mapping_when_push_fails(
+    setup_sync, monkeypatch: pytest.MonkeyPatch
+):
+    service, manager, local_file, remote_file = setup_sync
+    baseline_hash = service.calculate_file_hash("baseline")
+    local_file.write_text("local update", encoding="utf-8")
+
+    async def fail_push(_internal_id: str, _content: str) -> bool:
+        return False
+
+    monkeypatch.setattr(service, "push_file", fail_push)
+
+    assert await service.sync_all() == []
+    assert remote_file.read_text(encoding="utf-8") == "baseline"
+    mapping = manager.get_mapping_by_internal_id(str(local_file))
+    assert mapping is not None
+    assert mapping.last_synced_hash == baseline_hash
+
+
+@pytest.mark.asyncio
+async def test_sync_all_advances_mapping_when_both_sides_match(setup_sync):
+    service, manager, local_file, remote_file = setup_sync
+    local_file.write_text("same update", encoding="utf-8")
+    remote_file.write_text("same update", encoding="utf-8")
+
+    assert await service.sync_all() == []
+    mapping = manager.get_mapping_by_internal_id(str(local_file))
+    assert mapping is not None
+    assert mapping.last_synced_hash == service.calculate_file_hash("same update")
