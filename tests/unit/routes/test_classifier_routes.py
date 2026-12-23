@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 
 from backend.main import app
 from backend.models import ClassifyResponse
+from backend.services.i18n_service import get_message
 
 client = TestClient(app)
 
@@ -47,16 +48,22 @@ def test_classify_text_error(mock_classification_service):
     """POST /classifier/classify 에러 처리 테스트"""
     # Mock 설정 (예외 발생)
     mock_classification_service.classify = AsyncMock(
-        side_effect=Exception("Service Error")
+        side_effect=RuntimeError("Service Error")
     )
 
     # 요청
     payload = {"text": "Error case"}
     response = client.post("/classifier/classify", json=payload)
 
-    # 검증
+    # 검증: 전역 http_exception_handler의 i18n JSON 에러 응답 및 내부 예외 비노출 확인
     assert response.status_code == 500
-    assert "분류 실패" in response.json()["detail"]
+    body = response.json()
+    assert body == {
+        "status": "error",
+        "message": get_message("server_error"),
+        "status_code": 500,
+    }
+    assert "Service Error" not in body["message"]
 
 
 def test_classify_file_success(mock_classification_service):

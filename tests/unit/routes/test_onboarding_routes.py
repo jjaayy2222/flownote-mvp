@@ -1,9 +1,10 @@
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import app
+from backend.services.i18n_service import get_message
 
 client = TestClient(app)
 
@@ -89,4 +90,10 @@ def test_get_status_not_found(mock_onboarding_service):
     response = client.get("/onboarding/status/unknown_user")
 
     assert response.status_code == 404
-    assert response.json()["detail"] == "User not found"
+    body = response.json()
+    assert body == {
+        "status": "error",
+        "message": get_message("not_found"),
+        "status_code": 404,
+    }
+    assert "unknown_user" not in body["message"]
