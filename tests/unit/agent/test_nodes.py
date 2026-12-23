@@ -1,12 +1,13 @@
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 from backend.agent.nodes import analyze_node, classify_node, should_retry
+from backend.agent.utils import DEFAULT_MODEL_NAME
 
 # AgentState는 TypedDict이므로 import만 하면 됨
 
 
-class TestAgentNodes(unittest.TestCase):
+class TestAgentNodes(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         self.base_state = {
@@ -30,13 +31,21 @@ class TestAgentNodes(unittest.TestCase):
         self.assertEqual(result["extracted_keywords"], ["Keyword1", "Keyword2"])
         mock_extract.assert_called_once_with("Sample content")
 
+    @patch(
+        "backend.agent.nodes.resolve_active_model",
+        new_callable=AsyncMock,
+        return_value=DEFAULT_MODEL_NAME,
+    )
     @patch("backend.agent.nodes.get_llm")
-    def test_classify_node_stubs(self, mock_get_llm):
+    async def test_classify_node_stubs(self, mock_get_llm, mock_resolve_model):
         """LLM 초기화 실패 시 Stub 반환 검증 (Fail-safe)"""
         # Mock LLM initialization failure
         mock_get_llm.return_value = None
 
-        result = classify_node(self.base_state)
+        result = await classify_node(self.base_state)
+
+        mock_resolve_model.assert_awaited_once()
+        mock_get_llm.assert_called_once_with(DEFAULT_MODEL_NAME)
 
         # Stub 값 검증 (구조적 검증)
         classification_result = result.get("classification_result", {})
@@ -51,7 +60,7 @@ class TestAgentNodes(unittest.TestCase):
         reasoning = result.get("reasoning", "")
         self.assertIsInstance(reasoning, str)
         self.assertTrue(
-            len(reasoning) > 0, "Reasoning should be provided even upon failure"
+            bool(reasoning), "Reasoning should be provided even upon failure"
         )
 
     def test_should_retry_logic(self):

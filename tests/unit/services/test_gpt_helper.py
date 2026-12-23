@@ -1,7 +1,7 @@
 # tests/unit/services/test_gpt_helper.py
 
 import json
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -83,12 +83,19 @@ def test_classify_text_success(gpt_helper):
         assert result["confidence"] == 0.95
 
 
-def test_classify_text_error(gpt_helper):
+@pytest.mark.parametrize(
+    "exc",
+    [
+        RuntimeError("API Error"),
+        json.JSONDecodeError("Expecting value", "bad json", 0),
+    ],
+)
+def test_classify_text_error(gpt_helper, exc):
     """
-    classify_text 에러 발생 시 Fallback 테스트
+    classify_text 처리 대상 예외 발생 시 PII-안전 Fallback 반환 테스트
     """
     # Arrange
-    with patch.object(gpt_helper, "_call", side_effect=Exception("API Error")):
+    with patch.object(gpt_helper, "_call", side_effect=exc):
         # Act
         result = gpt_helper.classify_text("Test Text", ["Projects", "Areas"])
 
@@ -96,3 +103,5 @@ def test_classify_text_error(gpt_helper):
         assert result["status"] == "error"
         assert result["category"] == "Projects"  # 첫 번째 카테고리 반환
         assert result["confidence"] == 0.5
+        assert result["reasoning"] == "분류 중 오류가 발생했습니다."
+        assert str(exc) not in result["reasoning"]

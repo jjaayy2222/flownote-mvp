@@ -4,7 +4,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from backend.classifier.conflict_resolver import ClassificationResult
 from backend.services.conflict_service import ConflictService
 
 
@@ -76,24 +75,34 @@ async def test_classify_text_success():
 
 
 @pytest.mark.asyncio
-async def test_classify_text_error_handling():
+@pytest.mark.parametrize(
+    "exc",
+    [
+        RuntimeError("PARA Agent Error"),
+        ValueError("Invalid input payload"),
+        OSError("Storage unavailable"),
+        TypeError("Unexpected type"),
+    ],
+)
+async def test_classify_text_error_handling(exc):
     """
     ConflictService.classify_text 예외 처리 테스트
-    - 내부 로직에서 에러 발생 시 status='error' 반환 검증
+    - 처리 대상 예외 발생 시 내부 상세를 노출하지 않고 status='error'를 반환하는지 검증
     """
     # Arrange
     service = ConflictService()
     mock_text = "에러 유발 텍스트"
 
-    # Mocking to raise exception
+    # Mocking to raise expected domain/runtime exception
     with patch(
         "backend.services.conflict_service.run_para_agent", new_callable=AsyncMock
     ) as mock_para_agent:
-        mock_para_agent.side_effect = Exception("PARA Agent Error")
+        mock_para_agent.side_effect = exc
 
         # Act
         result = await service.classify_text(mock_text)
 
         # Assert
         assert result["status"] == "error"
-        assert "PARA Agent Error" in result["error"]
+        assert result["error"] == "Classification failed due to internal error"
+        assert str(exc) not in result["error"]
