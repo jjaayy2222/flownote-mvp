@@ -10,11 +10,14 @@ Human-in-the-Loop (HitL) 기능 테스트.
 
 import inspect
 import uuid
+from typing import Any, cast
 
 import pytest
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import MemorySaver
 
 from backend.agent.graph import create_workflow
+from backend.agent.state import AgentState
 
 
 class TestHumanInTheLoop:
@@ -24,36 +27,37 @@ class TestHumanInTheLoop:
     # 헬퍼 메서드: 테스트 간 공통 셋업 중복 제거
     # ------------------------------------------------------------------
 
-    def _make_config(self, prefix: str = "test") -> dict:
+    def _make_config(self, prefix: str = "test") -> RunnableConfig:
         """고유한 thread_id를 포함하는 LangGraph configurable 딕셔너리 반환.
 
         각 테스트에서 독립적인 상태 격리를 보장하기 위해
         매 호출마다 새로운 UUID를 생성합니다.
         """
         thread_id = f"{prefix}-{uuid.uuid4()}"
-        return {"configurable": {"thread_id": thread_id}}
+        return RunnableConfig(configurable={"thread_id": thread_id})
 
-    def _make_initial_state(self, file_name: str = "hitl_test.md") -> dict:
-        return {
-            "file_content": "Human-in-the-Loop Test Document",
-            "file_name": file_name,
-            "extracted_keywords": [],
-            "retrieved_context": "",
-            "retry_count": 0,
-            "confidence_score": 0.0,
-        }
+    def _make_initial_state(self, file_name: str = "hitl_test.md") -> AgentState:
+        return AgentState(
+            file_content="Human-in-the-Loop Test Document",
+            file_name=file_name,
+            extracted_keywords=[],
+            retrieved_context="",
+            retry_count=0,
+            confidence_score=0.0,
+        )
 
     # ------------------------------------------------------------------
     # 정상 실행 경로 테스트
     # ------------------------------------------------------------------
 
-    def test_workflow_runs_without_interrupt(self):
+    @pytest.mark.asyncio
+    async def test_workflow_runs_without_interrupt(self):
         """interrupt_before=None(기본값)일 때 워크플로우가 끝까지 자동 실행되는지 검증"""
         config = self._make_config("test-no-interrupt")
 
         # interrupt_before 없이 실행 (기본값: None → [])
         workflow = create_workflow(checkpointer=MemorySaver())
-        result = workflow.invoke(self._make_initial_state(), config=config)
+        result = await workflow.ainvoke(self._make_initial_state(), config=config)
 
         # 결과 객체 자체가 유효한지 확인
         assert (
@@ -62,14 +66,15 @@ class TestHumanInTheLoop:
 
         # 워크플로우가 실제로 terminal state에 도달했는지 검증
         # LangGraph에서 완전 종료 시: state.next == () (빈 튜플)
-        state = workflow.get_state(config)
+        state = await workflow.aget_state(config)
         assert state is not None, "State should be retrievable after complete run"
         assert not state.next, (
             f"Workflow should have no pending next nodes (terminal state), "
             f"got state.next={state.next!r}"
         )
 
-    def test_interrupt_before_accepts_empty_list(self):
+    @pytest.mark.asyncio
+    async def test_interrupt_before_accepts_empty_list(self):
         """interrupt_before=[]일 때 정상 실행되는지 검증 (빈 리스트 처리 확인)"""
         config = self._make_config("test-empty-interrupt")
 
@@ -78,7 +83,7 @@ class TestHumanInTheLoop:
             interrupt_before=[],  # 명시적 빈 리스트
         )
 
-        result = workflow.invoke(self._make_initial_state(), config=config)
+        result = await workflow.ainvoke(self._make_initial_state(), config=config)
         assert (
             result is not None
         ), "Workflow should run normally with empty interrupt_before"
@@ -86,7 +91,7 @@ class TestHumanInTheLoop:
         # 명시적 빈 리스트를 전달했을 때도 기본 설정과 동일하게
         # 워크플로우가 완전히 종료(terminal state)되는지 검증
         # LangGraph의 state.next는 tuple 타입: 완전 종료 시 () 반환
-        state = workflow.get_state(config)
+        state = await workflow.aget_state(config)
         assert not state.next, (
             f"Workflow with interrupt_before=[] should reach terminal state, "
             f"got state.next={state.next!r}"
@@ -107,7 +112,8 @@ class TestHumanInTheLoop:
             workflow is not None
         ), "tuple을 Sequence[str]로 전달해도 정상 컴파일되어야 함"
 
-    def test_interrupt_before_accepts_none(self):
+    @pytest.mark.asyncio
+    async def test_interrupt_before_accepts_none(self):
         """interrupt_before=None 명시 전달 시 정상 실행되는지 검증 (None → [] 정규화 경로 확인)
 
         create_workflow 내부에서 None을 []로 정규화하는 로직이
@@ -121,13 +127,13 @@ class TestHumanInTheLoop:
             interrupt_before=None,
         )
 
-        result = workflow.invoke(self._make_initial_state(), config=config)
+        result = await workflow.ainvoke(self._make_initial_state(), config=config)
         assert (
             result is not None
         ), "Workflow should run normally with interrupt_before=None (normalized to [])"
 
         # terminal state 검증: None 전달도 [] 와 동일하게 완전 종료되어야 함
-        state = workflow.get_state(config)
+        state = await workflow.aget_state(config)
         assert not state.next, (
             f"Workflow with interrupt_before=None should reach terminal state, "
             f"got state.next={state.next!r}"
@@ -137,7 +143,8 @@ class TestHumanInTheLoop:
     # 인터럽트 동작 테스트
     # ------------------------------------------------------------------
 
-    def test_workflow_interrupts_before_reflect_node(self):
+    @pytest.mark.asyncio
+    async def test_workflow_interrupts_before_reflect_node(self):
         """
         interrupt_before=['reflect'] 설정 시 reflect 노드 진입 전에 중단되는지 검증.
 
@@ -155,10 +162,10 @@ class TestHumanInTheLoop:
         )
 
         # 워크플로우 실행: retry 경로 진입 시 reflect 직전에 중단
-        workflow.invoke(self._make_initial_state(), config=config)
+        await workflow.ainvoke(self._make_initial_state(), config=config)
 
         # 상태가 저장되어야 하며
-        saved_state = workflow.get_state(config)
+        saved_state = await workflow.aget_state(config)
         assert saved_state is not None, "State should be saved after interruption"
 
         # 실제로 'reflect' 노드 직전에서 인터럽트가 발생했는지 검증:
@@ -236,21 +243,21 @@ class TestHumanInTheLoop:
         with pytest.raises(TypeError, match="interrupt_before"):
             create_workflow(
                 checkpointer=MemorySaver(),
-                interrupt_before=123,
+                interrupt_before=cast(Any, 123),
             )
 
         # set: 이터러블이지만 Sequence가 아니므로 거뛰야 함
         with pytest.raises(TypeError, match="interrupt_before"):
             create_workflow(
                 checkpointer=MemorySaver(),
-                interrupt_before={"reflect"},
+                interrupt_before=cast(Any, {"reflect"}),
             )
 
         # dict: 이터러블이지만 Sequence가 아니므로 거뛰야 함
         with pytest.raises(TypeError, match="interrupt_before"):
             create_workflow(
                 checkpointer=MemorySaver(),
-                interrupt_before={"reflect": True},
+                interrupt_before=cast(Any, {"reflect": True}),
             )
 
     def test_interrupt_before_raises_on_non_str_elements(self):
@@ -263,12 +270,12 @@ class TestHumanInTheLoop:
         with pytest.raises(TypeError, match="interrupt_before"):
             create_workflow(
                 checkpointer=MemorySaver(),
-                interrupt_before=[123, "reflect"],
+                interrupt_before=cast(Any, [123, "reflect"]),
             )
 
         # None 요소 혼합
         with pytest.raises(TypeError, match="interrupt_before"):
             create_workflow(
                 checkpointer=MemorySaver(),
-                interrupt_before=[None, "reflect"],
+                interrupt_before=cast(Any, [None, "reflect"]),
             )
