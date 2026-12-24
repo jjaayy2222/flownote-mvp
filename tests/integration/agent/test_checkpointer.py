@@ -19,6 +19,9 @@ import uuid
 
 import pytest
 from dotenv import load_dotenv
+from langchain_core.runnables import RunnableConfig
+
+from backend.agent.state import AgentState
 
 # 테스트 환경 변수 로드
 load_dotenv()
@@ -80,7 +83,8 @@ class TestRedisCheckpointer:
             "Check REDIS_URL and langgraph-checkpoint-redis installation."
         )
 
-    def test_workflow_state_persistence_with_thread_id(self):
+    @pytest.mark.asyncio
+    async def test_workflow_state_persistence_with_thread_id(self):
         """
         thread_id를 사용하여 에이전트 상태가 Redis에 저장되고 복구되는지 검증.
 
@@ -94,36 +98,37 @@ class TestRedisCheckpointer:
 
         # 고유한 thread_id 생성 (테스트 격리)
         thread_id = f"test-thread-{uuid.uuid4()}"
-        config = {"configurable": {"thread_id": thread_id}}
+        config = RunnableConfig(configurable={"thread_id": thread_id})
 
         # Checkpointer 초기화
         checkpointer = get_checkpointer()
         workflow = create_workflow(checkpointer=checkpointer)
 
         # 초기 상태 정의
-        initial_state = {
-            "file_content": "LangGraph Persistence Test Document",
-            "file_name": "test_persistence.md",
-            "extracted_keywords": [],
-            "retrieved_context": "",
-            "retry_count": 0,
-            "confidence_score": 0.0,
-        }
+        initial_state = AgentState(
+            file_content="LangGraph Persistence Test Document",
+            file_name="test_persistence.md",
+            extracted_keywords=[],
+            retrieved_context="",
+            retry_count=0,
+            confidence_score=0.0,
+        )
 
         # 1회차 실행
-        result = workflow.invoke(initial_state, config=config)
+        result = await workflow.ainvoke(initial_state, config=config)
 
         # 실행 결과 확인
         assert result is not None, "Workflow should return a result"
 
         # 2회차: 동일 thread_id로 상태 복구 확인
-        # get_state()로 저장된 상태를 가져옴
-        saved_state = workflow.get_state(config)
+        # aget_state()로 저장된 상태를 가져옴
+        saved_state = await workflow.aget_state(config)
 
         assert saved_state is not None, "State should be saved in Redis"
         assert saved_state.values is not None, "Saved state should have values"
 
-    def test_different_threads_are_isolated(self):
+    @pytest.mark.asyncio
+    async def test_different_threads_are_isolated(self):
         """
         서로 다른 thread_id는 독립적인 상태를 가지는지 검증 (격리성 테스트).
         """
@@ -136,30 +141,32 @@ class TestRedisCheckpointer:
         thread_id_1 = f"test-thread-{uuid.uuid4()}"
         thread_id_2 = f"test-thread-{uuid.uuid4()}"
 
-        state_1 = {
-            "file_content": "Document for Thread 1",
-            "file_name": "thread1.md",
-            "extracted_keywords": [],
-            "retrieved_context": "",
-            "retry_count": 0,
-            "confidence_score": 0.0,
-        }
-        state_2 = {
-            "file_content": "Document for Thread 2",
-            "file_name": "thread2.md",
-            "extracted_keywords": [],
-            "retrieved_context": "",
-            "retry_count": 0,
-            "confidence_score": 0.0,
-        }
+        state_1 = AgentState(
+            file_content="Document for Thread 1",
+            file_name="thread1.md",
+            extracted_keywords=[],
+            retrieved_context="",
+            retry_count=0,
+            confidence_score=0.0,
+        )
+        state_2 = AgentState(
+            file_content="Document for Thread 2",
+            file_name="thread2.md",
+            extracted_keywords=[],
+            retrieved_context="",
+            retry_count=0,
+            confidence_score=0.0,
+        )
+        config_1 = RunnableConfig(configurable={"thread_id": thread_id_1})
+        config_2 = RunnableConfig(configurable={"thread_id": thread_id_2})
 
         # 두 개의 독립적인 스레드 실행
-        workflow.invoke(state_1, config={"configurable": {"thread_id": thread_id_1}})
-        workflow.invoke(state_2, config={"configurable": {"thread_id": thread_id_2}})
+        await workflow.ainvoke(state_1, config=config_1)
+        await workflow.ainvoke(state_2, config=config_2)
 
         # 각 스레드의 상태 복구
-        saved_1 = workflow.get_state({"configurable": {"thread_id": thread_id_1}})
-        saved_2 = workflow.get_state({"configurable": {"thread_id": thread_id_2}})
+        saved_1 = await workflow.aget_state(config_1)
+        saved_2 = await workflow.aget_state(config_2)
 
         # 두 상태가 독립적으로 존재해야 함
         assert saved_1 is not None
@@ -205,7 +212,8 @@ class TestMemorySaverFallback:
             checkpointer, MemorySaver
         ), "Should fall back to MemorySaver when Redis backend is unavailable"
 
-    def test_workflow_runs_with_memory_saver(self, monkeypatch):
+    @pytest.mark.asyncio
+    async def test_workflow_runs_with_memory_saver(self, monkeypatch):
         """MemorySaver로도 워크플로우가 정상 실행되는지 검증"""
         from langgraph.checkpoint.memory import MemorySaver
 
@@ -214,19 +222,22 @@ class TestMemorySaverFallback:
         monkeypatch.delenv("REDIS_URL", raising=False)
 
         thread_id = f"test-memory-{uuid.uuid4()}"
-        config = {"configurable": {"thread_id": thread_id}}
+        config = RunnableConfig(configurable={"thread_id": thread_id})
 
         # MemorySaver 직접 주입
         workflow = create_workflow(checkpointer=MemorySaver())
 
-        initial_state = {
-            "file_content": "MemorySaver Test Document",
-            "file_name": "memory_test.md",
-            "extracted_keywords": [],
-            "retrieved_context": "",
-            "retry_count": 0,
-            "confidence_score": 0.0,
-        }
+        initial_state = AgentState(
+            file_content="MemorySaver Test Document",
+            file_name="memory_test.md",
+            extracted_keywords=[],
+            retrieved_context="",
+            retry_count=0,
+            confidence_score=0.0,
+        )
 
-        result = workflow.invoke(initial_state, config=config)
+        result = await workflow.ainvoke(initial_state, config=config)
         assert result is not None, "Workflow should run successfully with MemorySaver"
+        saved_state = await workflow.aget_state(config)
+        assert saved_state is not None
+        assert not saved_state.next
