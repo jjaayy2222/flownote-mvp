@@ -4,6 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import app
+from backend.services.i18n_service import get_message
 from tests.test_utils import validate_pydantic_error_structure
 
 client = TestClient(app)
@@ -23,7 +24,12 @@ def test_get_diff_not_found():
     response = client.get(f"/api/sync/conflicts/{MOCK_CONFLICT_ID}/diff")
     assert response.status_code == 404
     data = response.json()
-    assert "detail" in data
+    assert data == {
+        "status": "error",
+        "message": get_message("not_found"),
+        "status_code": 404,
+    }
+    assert MOCK_CONFLICT_ID not in data["message"]
 
 
 @pytest.mark.parametrize(
