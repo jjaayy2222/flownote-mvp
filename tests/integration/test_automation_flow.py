@@ -7,13 +7,11 @@
 - API 엔드포인트 동작 검증
 """
 
-import json
 import uuid
 import warnings
 from datetime import datetime, timedelta
-from pathlib import Path
-from typing import AbstractSet, Any, Mapping
-from unittest.mock import patch
+from typing import AbstractSet, Any, Mapping, Optional
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -25,12 +23,13 @@ from backend.models.automation import (
     AutomationTaskType,
     ReclassificationRecord,
 )
+from backend.services.i18n_service import get_message
 
 # 테스트용 클라이언트
 client = TestClient(app)
 
 # Schema Constants
-REQUIRED_ERROR_KEYS = {"detail"}
+REQUIRED_ERROR_KEYS = {"status", "message", "status_code"}
 REQUIRED_LOG_LIST_KEYS = {"total", "logs"}
 
 
@@ -119,8 +118,8 @@ class TestAutomationFlow:
         - 필수 키 존재 여부 검증 (Contract)
         - 추가 키 발견 시 경고 발생 (Visibility using warnings)
         """
-        assert required_keys.issubset(
-            data.keys()
+        assert (
+            required_keys <= data.keys()
         ), f"Missing keys in {context}. Expected {required_keys}"
 
         extra = set(data.keys()) - required_keys
@@ -130,11 +129,18 @@ class TestAutomationFlow:
                 f"Extra keys found in {context}: {extra}", UserWarning, stacklevel=2
             )
 
-    def _assert_error_schema(self, data: Mapping[str, Any]):
-        """에러 응답 스키마 검증 헬퍼"""
+    def _assert_error_schema(
+        self, data: Mapping[str, Any], expected_status_code: Optional[int] = None
+    ):
+        """전역 http_exception_handler 에러 응답 스키마 검증 헬퍼"""
         assert isinstance(data, Mapping)
         self._validate_schema_keys(data, REQUIRED_ERROR_KEYS, "error response")
-        assert isinstance(data["detail"], str)
+        assert data["status"] == "error"
+        assert isinstance(data["message"], str)
+        assert data["message"]
+        assert isinstance(data["status_code"], int)
+        if expected_status_code is not None:
+            assert data["status_code"] == expected_status_code
 
     def _assert_log_list_schema(self, data: Mapping[str, Any]):
         """로그 목록 응답 스키마 검증 헬퍼"""
@@ -245,16 +251,27 @@ class TestAutomationFlow:
         for task_name in expected_tasks:
             assert task_name in schedule, f"Schedule '{task_name}' is missing"
 
-    def test_trigger_task_stub(self):
+    def test_trigger_task_broker_unavailable(self):
         """
-        [API] 수동 트리거 (Stub) 동작 검증
+        [API] 수동 트리거 시 Celery 브로커 미연결 오류(503) 응답 검증
         """
-        response = client.post(
-            "/api/automation/tasks/trigger", params={"task_type": "reclassification"}
-        )
-        # 현재 미구현이므로 501 반환 (404가 아니어야 함)
-        assert response.status_code == 501
-        assert "not implemented" in response.json()["detail"].lower()
+        mock_task = MagicMock()
+        mock_task.delay.side_effect = ConnectionError("Broker unreachable")
+
+        with patch(
+            "backend.api.endpoints.automation.resolve_celery_task",
+            return_value=(mock_task, "daily-reclassify"),
+        ):
+            response = client.post(
+                "/api/automation/tasks/trigger",
+                params={"task_type": "reclassification"},
+            )
+
+        assert response.status_code == 503
+        error_data = response.json()
+        self._assert_error_schema(error_data, expected_status_code=503)
+        assert "unavailable" in error_data["message"].lower()
+        assert "Broker unreachable" not in error_data["message"]
 
     def test_get_logs_empty_flow(self, mock_automation_env):
         """
@@ -285,9 +302,10 @@ class TestAutomationFlow:
 
         # 에러 응답 구조 검증 (헬퍼 사용)
         error_data = response.json()
-        self._assert_error_schema(error_data)
-        # 상세 메시지 검증 (Log not found)
-        assert "not found" in error_data["detail"].lower()
+        self._assert_error_schema(error_data, expected_status_code=404)
+        # i18n 메시지 검증 및 요청 식별자 비노출 확인
+        assert error_data["message"] == get_message("not_found")
+        assert non_existent_log_id not in error_data["message"]
 
     def test_get_logs_empty_file_flow(self, mock_automation_env):
         """
