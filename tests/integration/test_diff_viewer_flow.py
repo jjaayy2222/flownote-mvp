@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 
 from backend.main import app
 from backend.services.i18n_service import get_message
-from tests.test_utils import validate_pydantic_error_structure
+from tests.validation_helpers import validate_pydantic_error_structure
 
 client = TestClient(app)
 
@@ -32,21 +32,10 @@ def test_get_diff_not_found():
     assert MOCK_CONFLICT_ID not in data["message"]
 
 
-@pytest.mark.parametrize(
-    "method, expected_status",
-    [
-        ("keep_local", 404),  # conflict not in JSONL → 404 before resolution
-        ("keep_remote", 404),
-        ("keep_both", 404),
-        ("invalid_method", 422),  # validation error fires before lookup
-    ],
-)
-def test_resolve_conflict_scenarios(method, expected_status):
+@pytest.mark.parametrize("method", ["keep_local", "keep_remote", "keep_both"])
+def test_resolve_conflict_not_found(method):
     """
-    Verify POST /resolve status codes for each resolution method.
-
-    - Valid methods with a non-existent conflict_id → 404
-    - Invalid method string → 422 (Pydantic validation, before any lookup)
+    Verify POST /resolve returns 404 for valid methods when conflict_id is missing.
     Uses ``params`` for safe query-parameter encoding.
     """
     response = client.post(
@@ -54,11 +43,17 @@ def test_resolve_conflict_scenarios(method, expected_status):
         params={"resolution_method": method},
     )
 
-    assert response.status_code == expected_status
+    assert response.status_code == 404
 
-    if expected_status == 422:
-        # Pydantic validation error structure check
-        assert response.status_code == 422
-        validate_pydantic_error_structure(
-            response.json(), ("query", "resolution_method")
-        )
+
+def test_resolve_conflict_invalid_method():
+    """
+    Verify POST /resolve returns 422 for an invalid resolution method before lookup.
+    """
+    response = client.post(
+        f"/api/sync/conflicts/{MOCK_CONFLICT_ID}/resolve",
+        params={"resolution_method": "invalid_method"},
+    )
+
+    assert response.status_code == 422
+    validate_pydantic_error_structure(response.json(), ("query", "resolution_method"))

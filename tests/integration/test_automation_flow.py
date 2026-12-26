@@ -67,9 +67,8 @@ def seeded_logs(mock_automation_env):
     """
     테스트용 로그 데이터 생성
     """
-    logs = []
-    # 1. 아카이브 실패 로그 (과거 - 1시간 전)
-    logs.append(
+    logs = [
+        # 1. 아카이브 실패 로그 (과거 - 1시간 전)
         AutomationLog(
             log_id=str(uuid.uuid4()),
             task_type=AutomationTaskType.ARCHIVING,
@@ -79,11 +78,8 @@ def seeded_logs(mock_automation_env):
             files_processed=5,
             started_at=datetime.now() - timedelta(hours=1),
             details={"error": "Permission denied"},
-        )
-    )
-
-    # 2. 재분류 성공 로그 (최신 - 현재)
-    logs.append(
+        ),
+        # 2. 재분류 성공 로그 (최신 - 현재)
         AutomationLog(
             log_id=str(uuid.uuid4()),
             task_type=AutomationTaskType.RECLASSIFICATION,
@@ -93,8 +89,8 @@ def seeded_logs(mock_automation_env):
             files_processed=10,
             files_updated=2,
             started_at=datetime.now(),
-        )
-    )
+        ),
+    ]
 
     log_file = mock_automation_env["log_file"]
     with open(log_file, "w", encoding="utf-8") as f:
@@ -122,8 +118,7 @@ class TestAutomationFlow:
             required_keys <= data.keys()
         ), f"Missing keys in {context}. Expected {required_keys}"
 
-        extra = set(data.keys()) - required_keys
-        if extra:
+        if extra := set(data.keys()) - required_keys:
             # stacklevel=2: 경고를 헬퍼 내부가 아닌 호출자(테스트 메서드) 위치에서 발생시킴
             warnings.warn(
                 f"Extra keys found in {context}: {extra}", UserWarning, stacklevel=2
@@ -148,6 +143,14 @@ class TestAutomationFlow:
         self._validate_schema_keys(data, REQUIRED_LOG_LIST_KEYS, "log list response")
         assert isinstance(data["total"], int)
         assert isinstance(data["logs"], list)
+
+    def _assert_log_items_schema(self, logs: list[Any]):
+        """로그 목록 내부 원소 스키마 검증 헬퍼"""
+        required_item_keys = {"log_id", "task_type", "status", "started_at"}
+        for log in logs:
+            assert isinstance(log, dict)
+            missing_keys = required_item_keys - log.keys()
+            assert not missing_keys, f"Missing keys in log item: {sorted(missing_keys)}"
 
     def test_get_logs_flow(self, mock_automation_env, seeded_logs):
         """
@@ -203,22 +206,18 @@ class TestAutomationFlow:
         [Flow] 재분류 이력 조회 플로우
         """
         # 데이터 시딩
-        records = [
-            ReclassificationRecord(
-                record_id="rec-1",
-                automation_log_id="log-1",
-                file_path="/data/test.md",
-                old_category="Inbox",
-                new_category="Projects",
-                confidence_score=0.95,
-                processed_at=datetime.now(),
-            )
-        ]
+        record = ReclassificationRecord(
+            record_id="rec-1",
+            automation_log_id="log-1",
+            file_path="/data/test.md",
+            old_category="Inbox",
+            new_category="Projects",
+            confidence_score=0.95,
+            processed_at=datetime.now(),
+        )
 
         reclass_file = mock_automation_env["reclass_file"]
-        with open(reclass_file, "w", encoding="utf-8") as f:
-            for r in records:
-                f.write(r.model_dump_json() + "\n")
+        reclass_file.write_text(record.model_dump_json() + "\n", encoding="utf-8")
 
         # API 호출
         response = client.get("/api/automation/reclassifications")
@@ -248,8 +247,8 @@ class TestAutomationFlow:
             "cleanup-logs",
         ]
 
-        for task_name in expected_tasks:
-            assert task_name in schedule, f"Schedule '{task_name}' is missing"
+        missing_tasks = set(expected_tasks) - set(schedule.keys())
+        assert not missing_tasks, f"Missing schedules: {sorted(missing_tasks)}"
 
     def test_trigger_task_broker_unavailable(self):
         """
@@ -280,8 +279,7 @@ class TestAutomationFlow:
         """
         log_file = mock_automation_env["log_file"]
         # 로그 파일 삭제하여 빈 상태 강제
-        if log_file.exists():
-            log_file.unlink()
+        log_file.unlink(missing_ok=True)
 
         response = client.get("/api/automation/logs")
         assert response.status_code == 200
@@ -341,10 +339,4 @@ class TestAutomationFlow:
 
         # 내부 원소 검증
         assert len(data["logs"]) > 0
-        for log in data["logs"]:
-            assert isinstance(log, dict)
-            # 필수 키 일부 검증 (API Contract)
-            assert "log_id" in log
-            assert "task_type" in log
-            assert "status" in log
-            assert "started_at" in log
+        self._assert_log_items_schema(data["logs"])
