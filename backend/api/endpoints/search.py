@@ -125,7 +125,7 @@ async def hybrid_search_get(
         normalized_query = _SEARCH_QUERY_ADAPTER.validate_python(q)
     except ValidationError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="검색 질의는 공백 제거 후 비어 있을 수 없습니다.",
         ) from exc
 
@@ -170,7 +170,7 @@ async def _run_hybrid_search(
         # PARA 카테고리 유효성 오류 등
         log_agent_error(logger, "Hybrid search validation error", exc, level="warning")
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="잘못된 검색 매개변수가 제공되었습니다.",
         ) from exc
     except Exception as exc:

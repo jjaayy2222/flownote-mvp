@@ -6,11 +6,12 @@ GPT-4.1 API 기본 연결 테스트
 
 import os
 
+import pytest
 from dotenv import load_dotenv
 from openai import OpenAI
 
 
-def test_gpt41_connection():
+def check_gpt41_connection() -> bool:
     """
     GPT-4.1 API 연결 테스트
 
@@ -36,7 +37,7 @@ def test_gpt41_connection():
     print(f"  Base URL: {base_url if base_url else '❌ Not set'}")
     print(f"  Model: {model if model else '❌ Not set'}")
 
-    if not all([api_key, base_url, model]):
+    if not api_key or not base_url or not model:
         print("\n❌ Missing configuration in .env file")
         print("\n💡 Required in .env:")
         print("   GPT4.1_API_KEY=your_key_here")
@@ -60,13 +61,15 @@ def test_gpt41_connection():
             temperature=0,
         )
 
-        result = response.choices[0].message.content.strip()
+        content = response.choices[0].message.content
+        result = content.strip() if content is not None else ""
 
         print(f"\n✅ Connection successful!")
         print(f"   Response: '{result}'")
-        print(
-            f"   Tokens used: {response.usage.total_tokens if hasattr(response, 'usage') else 'N/A'}"
+        tokens_used = (
+            response.usage.total_tokens if response.usage is not None else "N/A"
         )
+        print(f"   Tokens used: {tokens_used}")
 
         return True
 
@@ -81,12 +84,27 @@ def test_gpt41_connection():
         return False
 
 
+def test_gpt41_connection() -> None:
+    """pytest 엔트리포인트: 필수 환경 변수가 없으면 건너뛰고, 반환값 없이 단언한다."""
+    load_dotenv()
+    if not all(
+        [
+            os.getenv("GPT4.1_API_KEY"),
+            os.getenv("GPT4.1_BASE_URL"),
+            os.getenv("GPT4.1_MODEL"),
+        ]
+    ):
+        pytest.skip("GPT-4.1 environment variables are not configured")
+
+    assert check_gpt41_connection()
+
+
 if __name__ == "__main__":
     print("\n" + "🚀" + "=" * 48 + "🚀")
     print("   GPT-4.1 Vision API Connection Test")
     print("🚀" + "=" * 48 + "🚀")
 
-    success = test_gpt41_connection()
+    success = check_gpt41_connection()
 
     print("\n" + "=" * 50)
     if success:
