@@ -188,11 +188,11 @@ async def validation_exception_handler(
 
     # Use consistent response structure with http_exception_handler
     return JSONResponse(
-        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         content={
             "status": "error",
             "message": message,
-            "status_code": status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "status_code": status.HTTP_422_UNPROCESSABLE_CONTENT,
             "errors": errors,  # Additional field for validation details
         },
     )
