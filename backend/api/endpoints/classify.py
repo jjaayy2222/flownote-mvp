@@ -3,6 +3,8 @@
 """Classification Endpoint"""
 
 import math
+from pathlib import Path
+from typing import Optional
 
 from fastapi import APIRouter, Depends, File, UploadFile
 
@@ -15,11 +17,28 @@ from ...services.i18n_service import get_message
 router = APIRouter(prefix="/classify", tags=["classify"])
 
 
+def _sanitize_filename(raw_filename: Optional[str]) -> str:
+    """클라이언트 파일명에서 경로 성분을 제거하고 유효한 파일명만 반환한다."""
+    if not raw_filename:
+        return ""
+    candidate = Path(raw_filename.replace("\\", "/")).name.strip()
+    if candidate in {"", ".", ".."}:
+        return ""
+    return candidate
+
+
 @router.post("/file", response_model=FileProcessingResponse)
 async def classify_file(
     file: UploadFile = File(...), locale: str = Depends(get_locale)
 ) -> FileProcessingResponse:
     """파일 분류 엔드포인트 (다국어 지원)"""
+    safe_filename = _sanitize_filename(file.filename)
+    if not safe_filename:
+        raise localized_http_exception(
+            status_code=400,
+            message_key="bad_request",
+            locale=locale,
+        )
 
     # Validation: Check file size against global limit
     max_file_size = settings.MAX_UPLOAD_SIZE
@@ -40,6 +59,6 @@ async def classify_file(
 
     return FileProcessingResponse(
         status="processing",
-        message=get_message("file_processing", locale, filename=file.filename),
-        file=file.filename,
+        message=get_message("file_processing", locale, filename=safe_filename),
+        file=safe_filename,
     )

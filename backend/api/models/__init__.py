@@ -18,9 +18,11 @@ from backend.api.models.shared import (  # type: ignore[import]
     API_MESSAGE_DESC,
     API_STATUS_DESC,
     FEEDBACK_RATING_DESC,
+    FILE_PROCESSING_STATUS_DESC,
     SUCCESS_STATUS_DESC,
     ApiStatus,
     FeedbackRating,
+    FileProcessingStatus,
     SuccessStatus,
 )
 
@@ -68,9 +70,11 @@ class HealthCheckResponse(BaseResponse):
     """헬스체크 응답"""
 
 
-class FileProcessingResponse(BaseResponse):
+class FileProcessingResponse(BaseModel):
     """파일 처리 응답"""
 
+    status: FileProcessingStatus = Field(..., description=FILE_PROCESSING_STATUS_DESC)
+    message: str = Field(..., description=API_MESSAGE_DESC)
     file: str
 
 
@@ -424,6 +428,7 @@ __all__ = [
     "ConflictResolveResponse",
     # API Responses
     "ApiStatus",
+    "FileProcessingStatus",
     "SuccessStatus",
     "FeedbackRating",
     "BaseResponse",
