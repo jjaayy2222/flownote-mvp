@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, TypedDict
 
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
+from pydantic import SecretStr
 
 from backend.agent.error_utils import build_meta, log_agent_error
 from backend.config import ModelConfig
@@ -44,6 +45,19 @@ class ConflictResolutionState(TypedDict):
     final_report: ConflictReport  # 최종 보고서
 
 
+def _create_llm(temperature: float) -> ChatOpenAI:
+    """설정된 OpenAI API 키를 검증하고 ChatOpenAI 인스턴스를 생성한다."""
+    api_key = ModelConfig.GPT4O_MINI_API_KEY
+    if not api_key:
+        raise ValueError("GPT4O_MINI_API_KEY is not configured")
+    return ChatOpenAI(
+        api_key=SecretStr(api_key),
+        base_url=ModelConfig.GPT4O_MINI_BASE_URL,
+        model=ModelConfig.GPT4O_MINI_MODEL,
+        temperature=temperature,
+    )
+
+
 # ============================================
 # Node 1: Analyze (충돌 분석)
 # ============================================
@@ -52,12 +66,7 @@ def analyze_conflict_node(state: ConflictResolutionState) -> ConflictResolutionS
     conflict = state["current_conflict"]
     logger.info("🔍 분석 시작: %s", conflict.type)
 
-    llm = ChatOpenAI(
-        api_key=ModelConfig.GPT4O_MINI_API_KEY,
-        base_url=ModelConfig.GPT4O_MINI_BASE_URL,
-        model=ModelConfig.GPT4O_MINI_MODEL,
-        temperature=0.0,
-    )
+    llm = _create_llm(temperature=0.0)
 
     analysis_prompt = f"""메타데이터 충돌을 분석하세요.
 
@@ -126,12 +135,7 @@ def suggest_strategies_node(state: ConflictResolutionState) -> ConflictResolutio
 
     logger.info("💡 전략 제안 시작")
 
-    llm = ChatOpenAI(
-        api_key=ModelConfig.GPT4O_MINI_API_KEY,
-        base_url=ModelConfig.GPT4O_MINI_BASE_URL,
-        model=ModelConfig.GPT4O_MINI_MODEL,
-        temperature=0.3,
-    )
+    llm = _create_llm(temperature=0.3)
 
     strategy_prompt = f"""충돌 해결 전략을 제안하세요.
 
@@ -331,7 +335,7 @@ def resolve_conflicts_sync(conflicts: List[ConflictRecord]) -> ConflictReport:
 
     graph = create_conflict_resolver_graph()
 
-    all_resolutions = []
+    all_resolutions: List[ConflictResolution] = []
 
     # 각 충돌 처리
     for idx, conflict in enumerate(conflicts):
