@@ -2,10 +2,11 @@
 
 import logging
 from difflib import SequenceMatcher
-from typing import List
+from typing import Any, Dict, List
 
 from backend.agent.error_utils import log_agent_error
 from backend.models import ConflictRecord, ConflictReport, ConflictType
+from backend.utils.common import mask_pii_id
 
 logger = logging.getLogger(__name__)
 
@@ -118,7 +119,7 @@ class ConflictDetector:
     def detect_category_conflicts(self) -> List[ConflictRecord]:
         """카테고리 충돌 감지"""
         # 같은 파일이 여러 카테고리에 속하는지 확인
-        file_categories = {}
+        file_categories: Dict[Any, List[Any]] = {}
         for metadata in self.metadata:
             file_id = metadata.get("file_id")
             category = metadata.get("category")
@@ -129,9 +130,12 @@ class ConflictDetector:
         conflicts = []
         for file_id, categories in file_categories.items():
             if len(set(categories)) > 1:
+                masked_file_id = mask_pii_id(
+                    str(file_id) if file_id is not None else None
+                )
                 conflict = ConflictRecord(
                     type=ConflictType.CATEGORY_CONFLICT,
-                    description=f"파일 {file_id}가 여러 카테고리에 속함: {categories}",
+                    description=f"파일 {masked_file_id}가 여러 카테고리에 속함: {categories}",
                     severity=0.8,
                 )
                 conflicts.append(conflict)

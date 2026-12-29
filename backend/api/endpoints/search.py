@@ -9,7 +9,7 @@
 """
 
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import TypeAdapter, ValidationError
@@ -50,7 +50,7 @@ async def search_files(
 
     현재는 빈 결과를 반환합니다. RAG 검색은 /search/hybrid를 사용하세요.
     """
-    results = []
+    results: List[Dict[str, Any]] = []
     return SearchResponse(
         status="success",
         message=get_message("search_results", locale, count=len(results)),

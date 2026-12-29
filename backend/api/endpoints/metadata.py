@@ -6,6 +6,7 @@ Metadata Endpoint
 """
 
 import logging
+from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.concurrency import run_in_threadpool
@@ -128,13 +129,13 @@ async def update_metadata(
             )
 
         raw_updated = await run_in_threadpool(metadata_mgr.get_file, effective_file_id)
-        updated_record = raw_updated or {}
+        updated_record: Dict[str, Any] = dict(raw_updated) if raw_updated else {}
 
         return MetadataResponse(
             status="success",
             message=get_message("metadata_updated", locale),
             file_id=effective_file_id,
-            metadata=dict(updated_record),
+            metadata=updated_record,
         )
     except HTTPException:
         raise
