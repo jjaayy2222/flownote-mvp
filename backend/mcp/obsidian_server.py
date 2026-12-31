@@ -23,7 +23,11 @@ from backend.agent.error_utils import (  # type: ignore[import]
 from backend.config.mcp_config import ObsidianConfig
 from backend.mcp.sync_map_manager import get_sync_map_manager
 from backend.models.conflict import SyncConflict
-from backend.models.external_sync import ExternalToolConnection, ExternalToolType
+from backend.models.external_sync import (
+    ConnectionConfig,
+    ExternalToolConnection,
+    ExternalToolType,
+)
 from backend.services.sync_service import SyncServiceBase
 
 logger = logging.getLogger(__name__)
@@ -69,7 +73,10 @@ class ObsidianSyncService(SyncServiceBase):
         # 연결 정보 생성
         connection = ExternalToolConnection(
             tool_type=ExternalToolType.OBSIDIAN,
-            config={"vault_path": config.vault_path, "enabled": config.enabled},
+            config=ConnectionConfig(
+                base_path=config.vault_path,
+                enabled=config.enabled,
+            ),
         )
         super().__init__(connection)
 
@@ -79,6 +86,7 @@ class ObsidianSyncService(SyncServiceBase):
         self.is_watching = False
 
         # Async Event Loop 참조 (Thread-safe interaction 용)
+        self.loop: Optional[asyncio.AbstractEventLoop] = None
         try:
             self.loop = asyncio.get_running_loop()
         except RuntimeError:

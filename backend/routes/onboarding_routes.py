@@ -15,7 +15,7 @@ Refactored:
 """
 
 import logging
-from typing import TypedDict
+from typing import Any, Mapping, TypedDict
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -51,7 +51,7 @@ onboarding_service = OnboardingService()
 
 
 # 헬퍼 함수: 서비스 에러 처리 헬퍼
-def handle_service_error(result: ServiceResponse) -> None:
+def handle_service_error(result: Mapping[str, Any]) -> None:
     """
     서비스 결과에서 에러를 확인하고 HTTPException을 발생시킵니다.
 
