@@ -5,6 +5,7 @@ import re
 import threading
 import uuid
 from contextlib import suppress
+from inspect import isawaitable
 from typing import Dict, List, Literal, Optional
 
 import redis.asyncio as redis
@@ -141,14 +142,20 @@ async def read_mcp_runtime_status() -> Optional[Dict[str, object]]:
 
     client: Optional[redis.Redis] = None
     try:
-        client = redis.from_url(RedisConfig.REDIS_URL, decode_responses=True)
-        if not await client.ping():
+        redis_client = redis.from_url(RedisConfig.REDIS_URL, decode_responses=True)
+        if redis_client is None:
+            _log_read_failure_once()
+            return None
+        client = redis_client
+        ping_result = redis_client.ping()
+        ping_ok = await ping_result if isawaitable(ping_result) else ping_result
+        if not ping_ok:
             _log_read_failure_once()
             return None
 
         payloads: List[str] = []
-        async for key in client.scan_iter(match=f"{key_prefix}*"):
-            value = await client.get(key)
+        async for key in redis_client.scan_iter(match=f"{key_prefix}*"):
+            value = await redis_client.get(key)
             if value is not None:
                 payloads.append(value)
 

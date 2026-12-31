@@ -50,9 +50,9 @@ def _lazy_init(instance_ref: Dict[str, Any], factory) -> Any:
 
 
 # Instance references container
-_classifier_ref = {"value": None}
-_retriever_ref = {"value": None}
-_aggregator_ref = {"value": None}
+_classifier_ref: Dict[str, Any] = {"value": None}
+_retriever_ref: Dict[str, Optional[FAISSRetriever]] = {"value": None}
+_aggregator_ref: Dict[str, Any] = {"value": None}
 
 
 def get_classifier() -> HybridClassifier:
