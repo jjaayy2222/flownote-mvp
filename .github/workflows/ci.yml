@@ -27,9 +27,9 @@ jobs:
         if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
         if [ -f requirements-dev.txt ]; then pip install -r requirements-dev.txt; fi
 
-    - name: Type check backend API with mypy
+    - name: Type check backend packages with mypy
       run: |
-        mypy --follow-imports=silent backend/api/
+        mypy --follow-imports=silent backend/api/ backend/models/ backend/config/ backend/routes/ backend/mcp/ backend/agent/
 
     - name: Run tests with pytest
       env:
