@@ -12,7 +12,7 @@ from typing import Any, Dict, Optional, TypedDict, cast
 from langchain_core.tools import (  # type: ignore[import, import-untyped, reportMissingImports]
     tool,
 )
-from tavily import TavilyClient
+from tavily import TavilyClient  # type: ignore[import-untyped]
 
 from backend.agent.error_utils import (  # type: ignore[import, import-untyped, reportMissingImports]
     is_system_error,
@@ -204,7 +204,7 @@ def _normalize_doc(doc: Any) -> SerializedDoc:
     # → isinstance(normalized_id, str)은 사실상 "normalized_id is not None"과 동일.
     # → int, UUID 등 비-str raw_id도 이미 str()로 변환된 뒤 이 가드에 도달하므로 로깅에서 탈락하지 않음.
     # [Security] _MAX_LOG_DOC_ID_LEN으로 잘라 PII 방지.
-    # type: ignore[index]: isinstance(str) 블록 내에서도 Pyre2가 str 슬라이스를 오판단하는 알려진 False Positive.
+    # 아래 슬라이스의 ignore 주석: isinstance(str) 블록 내에서도 Pyre2가 str 슬라이스를 오판단하는 알려진 False Positive 억제.
     if isinstance(normalized_id, str):
         _doc_id_for_log: Optional[str] = normalized_id[:_MAX_LOG_DOC_ID_LEN]  # type: ignore[index]
     else:

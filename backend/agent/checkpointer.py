@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Optional
 
 # Type Checking Only Imports
 if TYPE_CHECKING:
@@ -15,13 +15,15 @@ from backend.agent.error_utils import log_agent_error
 # \ub85c\uac70 \uc124\uc815
 logger = logging.getLogger(__name__)
 
+ShallowRedisSaver: Optional[Any]
 try:
     # Redis Checkpointer 의존성 확인 (Optional)
     # 실제 사용 시: pip install langgraph-checkpoint-redis
     # ShallowRedisSaver: RedisJSON 모듈 없이 동작하는 경량 버전 (기본 Redis 호환)
     # RedisSaver: RedisJSON 모듈 필요 (고급 기능 지원)
-    from langgraph.checkpoint.redis import ShallowRedisSaver
+    from langgraph.checkpoint.redis import ShallowRedisSaver as _ShallowRedisSaver
 
+    ShallowRedisSaver = _ShallowRedisSaver
     _REDIS_AVAILABLE = True
 except ImportError:
     ShallowRedisSaver = None
@@ -42,7 +44,7 @@ def get_checkpointer() -> BaseCheckpointSaver:
     """
     redis_url = os.getenv("REDIS_URL")
 
-    if redis_url and _REDIS_AVAILABLE:
+    if redis_url and _REDIS_AVAILABLE and ShallowRedisSaver is not None:
         try:
             # ShallowRedisSaver: 기본 Redis 명령어만 사용 (JSON.SET 불필요)
             # Security Fix: Do not log sensitive REDIS_URL

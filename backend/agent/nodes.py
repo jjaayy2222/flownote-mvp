@@ -21,11 +21,17 @@ from backend.services.topic_clustering_service import cluster_user_topics
 
 # Try importing specific exceptions for better error handling
 try:
-    from langchain_core.exceptions import OutputParserException
+    from langchain_core.exceptions import (
+        OutputParserException as _OutputParserException,
+    )
+
+    OutputParserException: type[Exception] = _OutputParserException
 except ImportError:
     # 런타임에 의존성이 구버전이거나 없을 경우를 대비한 더미 클래스
-    class OutputParserException(Exception):
+    class _FallbackOutputParserException(Exception):
         pass
+
+    OutputParserException = _FallbackOutputParserException
 
 
 # =================================================================
